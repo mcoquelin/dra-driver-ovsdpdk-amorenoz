@@ -209,12 +209,20 @@ func (d *DeviceState) PrepareResourceClaim(ctx context.Context, claim *resourcea
 		"socket", pd.Socket,
 	)
 
+	socketPathAttr := ptr.To(pd.Socket.ContainerPath)
+	bridgeNameAttr := ptr.To(pd.BridgeName)
 	devices := []kubeletplugin.Device{
 		{
 			Requests:     []string{allocResult.Request},
 			PoolName:     allocResult.Pool,
 			DeviceName:   allocResult.Device,
 			CDIDeviceIDs: []string{cdiDeviceID},
+			Metadata: &kubeletplugin.DeviceMetadata{
+				Attributes: map[string]resourceapi.DeviceAttribute{
+					"socketPath": {StringValue: socketPathAttr},
+					"bridgeName": {StringValue: bridgeNameAttr},
+				},
+			},
 		},
 	}
 	pd.Devices = devices
