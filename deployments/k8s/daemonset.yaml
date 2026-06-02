@@ -5,7 +5,7 @@
 #
 # Or substitute before applying:
 #   sed 's|IMAGE|quay.io/amorenoz/dra-driver-ovsdpdk:latest|g' \
-#     deployments/daemonset.yaml | kubectl apply -f -
+#     deployments/k8s/daemonset.yaml | kubectl apply -f -
 
 apiVersion: apps/v1
 kind: DaemonSet
@@ -37,7 +37,7 @@ spec:
             - name: cni-bin
               mountPath: /opt/cni/bin
         - name: init-users
-          image: quay.io/amorenoz/virtio-device-plugin:dra_topo_v1.1
+          image: IMAGE
           command:
             - sh
             - -c
