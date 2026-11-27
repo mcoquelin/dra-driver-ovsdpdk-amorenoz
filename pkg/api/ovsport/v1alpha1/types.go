@@ -30,14 +30,42 @@ const (
 	APIVersion = consts.GroupName + "/v1alpha1"
 )
 
-// OvsPolicing configures ingress policing on an OVS port.
-type OvsPolicing struct {
+// OvsRateLimiting configures ingress and egress rate limiting on an OVS port.
+type OvsRateLimiting struct {
+	// Ingress configures policing of traffic received by OVS from the guest.
+	// +optional
+	Ingress *OvsIngressPolicing `json:"ingress,omitempty"`
+
+	// Egress configures policing of traffic transmitted by OVS to the guest,
+	// using the OVS-DPDK "egress-policer" QoS type.
+	// +optional
+	Egress *OvsEgressPolicing `json:"egress,omitempty"`
+}
+
+// OvsIngressPolicing configures ingress policing on an OVS port.
+type OvsIngressPolicing struct {
 	// MaxRate is the maximum ingress rate in kbps (ingress_policing_rate).
 	// Required. 0 means unlimited.
 	MaxRate *uint32 `json:"max_rate"`
 
 	// Burst is the maximum ingress burst size in kb (ingress_policing_burst).
 	// Optional. 0 or unset means OVS default.
+	// +optional
+	Burst *uint32 `json:"burst,omitempty"`
+}
+
+// OvsEgressPolicing configures egress policing on an OVS port. Only the
+// OVS-DPDK "egress-policer" QoS type (srTCM, single token bucket) is
+// supported.
+type OvsEgressPolicing struct {
+	// MaxRate is the maximum egress rate in kbps of L3 payload, mapped to the
+	// egress-policer committed information rate (cir = max_rate * 1000 / 8
+	// bytes/s). Required. 0 disables egress policing.
+	MaxRate *uint32 `json:"max_rate"`
+
+	// Burst is the committed burst size in kb, mapped to the egress-policer
+	// committed burst size (cbs = burst * 1000 / 8 bytes). Required when
+	// MaxRate is greater than 0, as OVS-DPDK has no default cbs.
 	// +optional
 	Burst *uint32 `json:"burst,omitempty"`
 }
@@ -52,9 +80,9 @@ type OvsPortConfig struct {
 	// +optional
 	Vlan *int `json:"vlan,omitempty"`
 
-	// Policing configures ingress policing on the OVS port.
+	// RateLimiting configures ingress and egress rate limiting on the OVS port.
 	// +optional
-	Policing *OvsPolicing `json:"policing,omitempty"`
+	RateLimiting *OvsRateLimiting `json:"rate_limiting,omitempty"`
 }
 
 func DefaultOvsPortConfig() *OvsPortConfig {

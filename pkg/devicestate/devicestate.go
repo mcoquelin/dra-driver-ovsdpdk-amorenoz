@@ -469,6 +469,14 @@ func deviceMetadataAttrs(containerSocketPath string, params *ovs.OvsPortParams) 
 		burst := int64(params.IngressBurst)
 		attrs["ingress-policing-burst"] = resourceapi.DeviceAttribute{IntValue: &burst}
 	}
+	if params.EgressRate > 0 {
+		rate := int64(params.EgressRate)
+		attrs["egress-policing-rate"] = resourceapi.DeviceAttribute{IntValue: &rate}
+	}
+	if params.EgressBurst > 0 {
+		burst := int64(params.EgressBurst)
+		attrs["egress-policing-burst"] = resourceapi.DeviceAttribute{IntValue: &burst}
+	}
 	return attrs
 }
 
@@ -485,12 +493,22 @@ func ovsPortParams(claim *resourceapi.ResourceClaim, portConfig *ovsportv1alpha1
 		Mtu:  bridge.Mtu,
 	}
 
-	if portConfig.Policing != nil {
-		if portConfig.Policing.MaxRate != nil {
-			params.IngressRate = int(*portConfig.Policing.MaxRate)
+	if rl := portConfig.RateLimiting; rl != nil {
+		if rl.Ingress != nil {
+			if rl.Ingress.MaxRate != nil {
+				params.IngressRate = int(*rl.Ingress.MaxRate)
+			}
+			if rl.Ingress.Burst != nil {
+				params.IngressBurst = int(*rl.Ingress.Burst)
+			}
 		}
-		if portConfig.Policing.Burst != nil {
-			params.IngressBurst = int(*portConfig.Policing.Burst)
+		if rl.Egress != nil {
+			if rl.Egress.MaxRate != nil {
+				params.EgressRate = int(*rl.Egress.MaxRate)
+			}
+			if rl.Egress.Burst != nil {
+				params.EgressBurst = int(*rl.Egress.Burst)
+			}
 		}
 	}
 	return params

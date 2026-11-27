@@ -96,5 +96,18 @@ var _ = Describe("OvsPortConfig", func() {
 			Expect(cfg.Vlan).NotTo(BeNil())
 			Expect(*cfg.Vlan).To(Equal(200))
 		})
+
+		It("unmarshals from a raw opaque payload with rate limiting", func() {
+			raw := `{"apiVersion":"ovsdpdk.k8snetworkplumbingwg.io/v1alpha1","kind":"OvsPortConfig","rate_limiting":{"ingress":{"max_rate":100000,"burst":10000},"egress":{"max_rate":50000,"burst":2048}}}`
+			var cfg OvsPortConfig
+			Expect(json.Unmarshal([]byte(raw), &cfg)).To(Succeed())
+			Expect(cfg.RateLimiting).NotTo(BeNil())
+			Expect(cfg.RateLimiting.Ingress).NotTo(BeNil())
+			Expect(*cfg.RateLimiting.Ingress.MaxRate).To(Equal(uint32(100000)))
+			Expect(*cfg.RateLimiting.Ingress.Burst).To(Equal(uint32(10000)))
+			Expect(cfg.RateLimiting.Egress).NotTo(BeNil())
+			Expect(*cfg.RateLimiting.Egress.MaxRate).To(Equal(uint32(50000)))
+			Expect(*cfg.RateLimiting.Egress.Burst).To(Equal(uint32(2048)))
+		})
 	})
 })

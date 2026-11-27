@@ -595,20 +595,27 @@ var _ = Describe("DeviceState prepare/unprepare", func() {
 			Expect(err).NotTo(HaveOccurred())
 		})
 
-		It("should pass QoS policing params to CreatePort", func(ctx SpecContext) {
+		It("should pass rate limiting params to CreatePort", func(ctx SpecContext) {
 			ds, mockFS, mockOVS, _ := newDeviceStateWithMocks(ctx, nil)
 
 			mockFS.EXPECT().CreateSocketDir(mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
 			mockOVS.EXPECT().CreatePort(mock.Anything, mock.Anything, mock.Anything, mock.Anything,
 				mock.MatchedBy(func(p *ovs.OvsPortParams) bool {
-					return p.IngressRate == 1000 && p.IngressBurst == 256
+					return p.IngressRate == 1000 && p.IngressBurst == 256 &&
+						p.EgressRate == 2000 && p.EgressBurst == 512
 				}),
 			).Return(nil).Once()
 
 			portCfg := ovsportv1alpha1.OvsPortConfig{
-				Policing: &ovsportv1alpha1.OvsPolicing{
-					MaxRate: ptr.To(uint32(1000)),
-					Burst:   ptr.To(uint32(256)),
+				RateLimiting: &ovsportv1alpha1.OvsRateLimiting{
+					Ingress: &ovsportv1alpha1.OvsIngressPolicing{
+						MaxRate: ptr.To(uint32(1000)),
+						Burst:   ptr.To(uint32(256)),
+					},
+					Egress: &ovsportv1alpha1.OvsEgressPolicing{
+						MaxRate: ptr.To(uint32(2000)),
+						Burst:   ptr.To(uint32(512)),
+					},
 				},
 			}
 			portCfg.APIVersion = ovsportv1alpha1.APIVersion
