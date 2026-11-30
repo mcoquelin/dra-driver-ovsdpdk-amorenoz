@@ -609,12 +609,12 @@ var _ = Describe("DeviceState prepare/unprepare", func() {
 			portCfg := ovsportv1alpha1.OvsPortConfig{
 				RateLimiting: &ovsportv1alpha1.OvsRateLimiting{
 					Ingress: &ovsportv1alpha1.OvsIngressPolicing{
-						MaxRate: ptr.To(uint32(1000)),
-						Burst:   ptr.To(uint32(256)),
+						MaxRateKbps: ptr.To(uint32(1000)),
+						BurstKb:     ptr.To(uint32(256)),
 					},
 					Egress: &ovsportv1alpha1.OvsEgressPolicing{
-						MaxRate: ptr.To(uint32(2000)),
-						Burst:   ptr.To(uint32(512)),
+						MaxRateKbps: 2000,
+						BurstKb:     512,
 					},
 				},
 			}

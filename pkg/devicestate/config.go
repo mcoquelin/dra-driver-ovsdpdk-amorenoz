@@ -105,15 +105,15 @@ func validatePortConfig(config *ovsportv1alpha1.OvsPortConfig) error {
 	if rl == nil {
 		return nil
 	}
-	if rl.Ingress != nil && rl.Ingress.MaxRate == nil {
-		return fmt.Errorf("rate_limiting.ingress.max_rate is required when rate_limiting.ingress is set")
+	if rl.Ingress != nil && rl.Ingress.MaxRateKbps == nil {
+		return fmt.Errorf("rate_limiting.ingress.maxRateKbps is required when rate_limiting.ingress is set")
 	}
 	if rl.Egress != nil {
-		if rl.Egress.MaxRate == nil {
-			return fmt.Errorf("rate_limiting.egress.max_rate is required when rate_limiting.egress is set")
+		if rl.Egress.MaxRateKbps == 0 {
+			return fmt.Errorf("rate_limiting.egress.maxRateKbps is required and must be greater than 0")
 		}
-		if *rl.Egress.MaxRate > 0 && (rl.Egress.Burst == nil || *rl.Egress.Burst == 0) {
-			return fmt.Errorf("rate_limiting.egress.burst is required and must be greater than 0 when rate_limiting.egress.max_rate is greater than 0")
+		if rl.Egress.BurstKb == 0 {
+			return fmt.Errorf("rate_limiting.egress.burstKb is required and must be greater than 0")
 		}
 	}
 	return nil

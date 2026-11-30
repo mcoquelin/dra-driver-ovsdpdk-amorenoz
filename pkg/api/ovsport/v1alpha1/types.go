@@ -44,30 +44,30 @@ type OvsRateLimiting struct {
 
 // OvsIngressPolicing configures ingress policing on an OVS port.
 type OvsIngressPolicing struct {
-	// MaxRate is the maximum ingress rate in kbps (ingress_policing_rate).
+	// MaxRateKbps is the maximum ingress rate in kbps (ingress_policing_rate).
 	// Required. 0 means unlimited.
-	MaxRate *uint32 `json:"max_rate"`
+	MaxRateKbps *uint32 `json:"maxRateKbps"`
 
-	// Burst is the maximum ingress burst size in kb (ingress_policing_burst).
+	// BurstKb is the maximum ingress burst size in kb (ingress_policing_burst).
 	// Optional. 0 or unset means OVS default.
 	// +optional
-	Burst *uint32 `json:"burst,omitempty"`
+	BurstKb *uint32 `json:"burstKb,omitempty"`
 }
 
 // OvsEgressPolicing configures egress policing on an OVS port. Only the
 // OVS-DPDK "egress-policer" QoS type (srTCM, single token bucket) is
 // supported.
 type OvsEgressPolicing struct {
-	// MaxRate is the maximum egress rate in kbps of L3 payload, mapped to the
-	// egress-policer committed information rate (cir = max_rate * 1000 / 8
-	// bytes/s). Required. 0 disables egress policing.
-	MaxRate *uint32 `json:"max_rate"`
+	// MaxRateKbps is the maximum egress rate in kbps of L3 payload, mapped to
+	// the egress-policer committed information rate (cir = maxRateKbps * 1000
+	// / 8 bytes/s). Required and must be greater than 0; omit
+	// rate_limiting.egress entirely to disable egress policing.
+	MaxRateKbps uint32 `json:"maxRateKbps"`
 
-	// Burst is the committed burst size in kb, mapped to the egress-policer
-	// committed burst size (cbs = burst * 1000 / 8 bytes). Required when
-	// MaxRate is greater than 0, as OVS-DPDK has no default cbs.
-	// +optional
-	Burst *uint32 `json:"burst,omitempty"`
+	// BurstKb is the committed burst size in kb, mapped to the egress-policer
+	// committed burst size (cbs = burstKb * 1000 / 8 bytes). Required and must
+	// be greater than 0, as OVS-DPDK has no default cbs.
+	BurstKb uint32 `json:"burstKb"`
 }
 
 // OvsPortConfig is the opaque per-allocation configuration embedded in a

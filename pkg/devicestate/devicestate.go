@@ -495,20 +495,16 @@ func ovsPortParams(claim *resourceapi.ResourceClaim, portConfig *ovsportv1alpha1
 
 	if rl := portConfig.RateLimiting; rl != nil {
 		if rl.Ingress != nil {
-			if rl.Ingress.MaxRate != nil {
-				params.IngressRate = int(*rl.Ingress.MaxRate)
+			if rl.Ingress.MaxRateKbps != nil {
+				params.IngressRate = int(*rl.Ingress.MaxRateKbps)
 			}
-			if rl.Ingress.Burst != nil {
-				params.IngressBurst = int(*rl.Ingress.Burst)
+			if rl.Ingress.BurstKb != nil {
+				params.IngressBurst = int(*rl.Ingress.BurstKb)
 			}
 		}
 		if rl.Egress != nil {
-			if rl.Egress.MaxRate != nil {
-				params.EgressRate = int(*rl.Egress.MaxRate)
-			}
-			if rl.Egress.Burst != nil {
-				params.EgressBurst = int(*rl.Egress.Burst)
-			}
+			params.EgressRate = int(rl.Egress.MaxRateKbps)
+			params.EgressBurst = int(rl.Egress.BurstKb)
 		}
 	}
 	return params

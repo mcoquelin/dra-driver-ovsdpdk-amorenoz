@@ -98,16 +98,16 @@ var _ = Describe("OvsPortConfig", func() {
 		})
 
 		It("unmarshals from a raw opaque payload with rate limiting", func() {
-			raw := `{"apiVersion":"ovsdpdk.k8snetworkplumbingwg.io/v1alpha1","kind":"OvsPortConfig","rate_limiting":{"ingress":{"max_rate":100000,"burst":10000},"egress":{"max_rate":50000,"burst":2048}}}`
+			raw := `{"apiVersion":"ovsdpdk.k8snetworkplumbingwg.io/v1alpha1","kind":"OvsPortConfig","rate_limiting":{"ingress":{"maxRateKbps":100000,"burstKb":10000},"egress":{"maxRateKbps":50000,"burstKb":2048}}}`
 			var cfg OvsPortConfig
 			Expect(json.Unmarshal([]byte(raw), &cfg)).To(Succeed())
 			Expect(cfg.RateLimiting).NotTo(BeNil())
 			Expect(cfg.RateLimiting.Ingress).NotTo(BeNil())
-			Expect(*cfg.RateLimiting.Ingress.MaxRate).To(Equal(uint32(100000)))
-			Expect(*cfg.RateLimiting.Ingress.Burst).To(Equal(uint32(10000)))
+			Expect(*cfg.RateLimiting.Ingress.MaxRateKbps).To(Equal(uint32(100000)))
+			Expect(*cfg.RateLimiting.Ingress.BurstKb).To(Equal(uint32(10000)))
 			Expect(cfg.RateLimiting.Egress).NotTo(BeNil())
-			Expect(*cfg.RateLimiting.Egress.MaxRate).To(Equal(uint32(50000)))
-			Expect(*cfg.RateLimiting.Egress.Burst).To(Equal(uint32(2048)))
+			Expect(cfg.RateLimiting.Egress.MaxRateKbps).To(Equal(uint32(50000)))
+			Expect(cfg.RateLimiting.Egress.BurstKb).To(Equal(uint32(2048)))
 		})
 	})
 })

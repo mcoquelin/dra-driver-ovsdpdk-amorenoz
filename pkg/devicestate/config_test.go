@@ -177,7 +177,7 @@ var _ = Describe("parseClaimConfigs", func() {
 		validIngressConfig := func(maxRate uint32) ovsportv1alpha1.OvsPortConfig {
 			cfg := validConfig()
 			cfg.RateLimiting = &ovsportv1alpha1.OvsRateLimiting{
-				Ingress: &ovsportv1alpha1.OvsIngressPolicing{MaxRate: new(maxRate)},
+				Ingress: &ovsportv1alpha1.OvsIngressPolicing{MaxRateKbps: new(maxRate)},
 			}
 			return cfg
 		}
@@ -185,8 +185,8 @@ var _ = Describe("parseClaimConfigs", func() {
 			cfg := validConfig()
 			cfg.RateLimiting = &ovsportv1alpha1.OvsRateLimiting{
 				Egress: &ovsportv1alpha1.OvsEgressPolicing{
-					MaxRate: new(maxRate),
-					Burst:   new(burst),
+					MaxRateKbps: maxRate,
+					BurstKb:     burst,
 				},
 			}
 			return cfg
@@ -200,109 +200,109 @@ var _ = Describe("parseClaimConfigs", func() {
 			Expect(result.getConfig(request).RateLimiting).To(BeNil())
 		})
 
-		It("accepts ingress with MaxRate only (Burst omitted)", func() {
+		It("accepts ingress with MaxRateKbps only (BurstKb omitted)", func() {
 			entry := makeOpaqueClaimConfig(nil, validIngressConfig(100000))
 			result, err := parseClaimConfigs([]resourceapi.DeviceAllocationConfiguration{entry})
 			Expect(err).NotTo(HaveOccurred())
 			got := result.getConfig(request)
 			Expect(got.RateLimiting).NotTo(BeNil())
 			Expect(got.RateLimiting.Ingress).NotTo(BeNil())
-			Expect(*got.RateLimiting.Ingress.MaxRate).To(Equal(uint32(100000)))
-			Expect(got.RateLimiting.Ingress.Burst).To(BeNil())
+			Expect(*got.RateLimiting.Ingress.MaxRateKbps).To(Equal(uint32(100000)))
+			Expect(got.RateLimiting.Ingress.BurstKb).To(BeNil())
 		})
 
-		It("accepts ingress with both MaxRate and Burst set", func() {
+		It("accepts ingress with both MaxRateKbps and BurstKb set", func() {
 			cfg := validConfig()
 			cfg.RateLimiting = &ovsportv1alpha1.OvsRateLimiting{
 				Ingress: &ovsportv1alpha1.OvsIngressPolicing{
-					MaxRate: new(uint32(100000)),
-					Burst:   new(uint32(10000)),
+					MaxRateKbps: new(uint32(100000)),
+					BurstKb:     new(uint32(10000)),
 				},
 			}
 			entry := makeOpaqueClaimConfig(nil, cfg)
 			result, err := parseClaimConfigs([]resourceapi.DeviceAllocationConfiguration{entry})
 			Expect(err).NotTo(HaveOccurred())
 			got := result.getConfig(request)
-			Expect(*got.RateLimiting.Ingress.MaxRate).To(Equal(uint32(100000)))
-			Expect(*got.RateLimiting.Ingress.Burst).To(Equal(uint32(10000)))
+			Expect(*got.RateLimiting.Ingress.MaxRateKbps).To(Equal(uint32(100000)))
+			Expect(*got.RateLimiting.Ingress.BurstKb).To(Equal(uint32(10000)))
 		})
 
-		It("accepts ingress MaxRate = 0 (unlimited)", func() {
+		It("accepts ingress MaxRateKbps = 0 (unlimited)", func() {
 			entry := makeOpaqueClaimConfig(nil, validIngressConfig(0))
 			result, err := parseClaimConfigs([]resourceapi.DeviceAllocationConfiguration{entry})
 			Expect(err).NotTo(HaveOccurred())
-			Expect(*result.getConfig(request).RateLimiting.Ingress.MaxRate).To(Equal(uint32(0)))
+			Expect(*result.getConfig(request).RateLimiting.Ingress.MaxRateKbps).To(Equal(uint32(0)))
 		})
 
-		It("accepts ingress Burst = 0 (OVS default)", func() {
+		It("accepts ingress BurstKb = 0 (OVS default)", func() {
 			cfg := validConfig()
 			cfg.RateLimiting = &ovsportv1alpha1.OvsRateLimiting{
 				Ingress: &ovsportv1alpha1.OvsIngressPolicing{
-					MaxRate: new(uint32(100000)),
-					Burst:   new(uint32(0)),
+					MaxRateKbps: new(uint32(100000)),
+					BurstKb:     new(uint32(0)),
 				},
 			}
 			entry := makeOpaqueClaimConfig(nil, cfg)
 			result, err := parseClaimConfigs([]resourceapi.DeviceAllocationConfiguration{entry})
 			Expect(err).NotTo(HaveOccurred())
-			Expect(*result.getConfig(request).RateLimiting.Ingress.Burst).To(Equal(uint32(0)))
+			Expect(*result.getConfig(request).RateLimiting.Ingress.BurstKb).To(Equal(uint32(0)))
 		})
 
-		It("returns an error when ingress is set but MaxRate is nil", func() {
+		It("returns an error when ingress is set but MaxRateKbps is nil", func() {
 			cfg := validConfig()
 			cfg.RateLimiting = &ovsportv1alpha1.OvsRateLimiting{
-				Ingress: &ovsportv1alpha1.OvsIngressPolicing{}, // MaxRate intentionally nil
+				Ingress: &ovsportv1alpha1.OvsIngressPolicing{}, // MaxRateKbps intentionally nil
 			}
 			entry := makeOpaqueClaimConfig(nil, cfg)
 			_, err := parseClaimConfigs([]resourceapi.DeviceAllocationConfiguration{entry})
-			Expect(err).To(MatchError(ContainSubstring("rate_limiting.ingress.max_rate is required")))
+			Expect(err).To(MatchError(ContainSubstring("rate_limiting.ingress.maxRateKbps is required")))
 		})
 
-		It("accepts egress with MaxRate and Burst set", func() {
+		It("accepts egress with MaxRateKbps and BurstKb set", func() {
 			entry := makeOpaqueClaimConfig(nil, validEgressConfig(50000, 2048))
 			result, err := parseClaimConfigs([]resourceapi.DeviceAllocationConfiguration{entry})
 			Expect(err).NotTo(HaveOccurred())
 			got := result.getConfig(request)
 			Expect(got.RateLimiting.Egress).NotTo(BeNil())
-			Expect(*got.RateLimiting.Egress.MaxRate).To(Equal(uint32(50000)))
-			Expect(*got.RateLimiting.Egress.Burst).To(Equal(uint32(2048)))
+			Expect(got.RateLimiting.Egress.MaxRateKbps).To(Equal(uint32(50000)))
+			Expect(got.RateLimiting.Egress.BurstKb).To(Equal(uint32(2048)))
 		})
 
-		It("accepts egress MaxRate = 0 without Burst", func() {
-			cfg := validConfig()
-			cfg.RateLimiting = &ovsportv1alpha1.OvsRateLimiting{
-				Egress: &ovsportv1alpha1.OvsEgressPolicing{MaxRate: new(uint32(0))},
+		It("returns an error when egress MaxRateKbps is 0", func() {
+			entry := makeOpaqueClaimConfig(nil, validEgressConfig(0, 2048))
+			_, err := parseClaimConfigs([]resourceapi.DeviceAllocationConfiguration{entry})
+			Expect(err).To(MatchError(ContainSubstring("rate_limiting.egress.maxRateKbps is required and must be greater than 0")))
+		})
+
+		It("returns an error when egress MaxRateKbps is omitted from the opaque config", func() {
+			raw := []byte(`{"apiVersion":"` + ovsportv1alpha1.APIVersion + `","kind":"OvsPortConfig","rate_limiting":{"egress":{"burstKb":2048}}}`)
+			entry := resourceapi.DeviceAllocationConfiguration{
+				Source: resourceapi.AllocationConfigSourceClaim,
+				DeviceConfiguration: resourceapi.DeviceConfiguration{
+					Opaque: &resourceapi.OpaqueDeviceConfiguration{
+						Driver:     consts.DriverName,
+						Parameters: runtime.RawExtension{Raw: raw},
+					},
+				},
 			}
-			entry := makeOpaqueClaimConfig(nil, cfg)
-			result, err := parseClaimConfigs([]resourceapi.DeviceAllocationConfiguration{entry})
-			Expect(err).NotTo(HaveOccurred())
-			Expect(*result.getConfig(request).RateLimiting.Egress.MaxRate).To(Equal(uint32(0)))
+			_, err := parseClaimConfigs([]resourceapi.DeviceAllocationConfiguration{entry})
+			Expect(err).To(MatchError(ContainSubstring("rate_limiting.egress.maxRateKbps is required and must be greater than 0")))
 		})
 
-		It("returns an error when egress is set but MaxRate is nil", func() {
+		It("returns an error when egress MaxRateKbps > 0 and BurstKb is omitted", func() {
 			cfg := validConfig()
 			cfg.RateLimiting = &ovsportv1alpha1.OvsRateLimiting{
-				Egress: &ovsportv1alpha1.OvsEgressPolicing{}, // MaxRate intentionally nil
+				Egress: &ovsportv1alpha1.OvsEgressPolicing{MaxRateKbps: 50000},
 			}
 			entry := makeOpaqueClaimConfig(nil, cfg)
 			_, err := parseClaimConfigs([]resourceapi.DeviceAllocationConfiguration{entry})
-			Expect(err).To(MatchError(ContainSubstring("rate_limiting.egress.max_rate is required")))
+			Expect(err).To(MatchError(ContainSubstring("rate_limiting.egress.burstKb is required and must be greater than 0")))
 		})
 
-		It("returns an error when egress MaxRate > 0 and Burst is omitted", func() {
-			cfg := validConfig()
-			cfg.RateLimiting = &ovsportv1alpha1.OvsRateLimiting{
-				Egress: &ovsportv1alpha1.OvsEgressPolicing{MaxRate: new(uint32(50000))},
-			}
-			entry := makeOpaqueClaimConfig(nil, cfg)
-			_, err := parseClaimConfigs([]resourceapi.DeviceAllocationConfiguration{entry})
-			Expect(err).To(MatchError(ContainSubstring("rate_limiting.egress.burst is required")))
-		})
-
-		It("returns an error when egress MaxRate > 0 and Burst is 0", func() {
+		It("returns an error when egress MaxRateKbps > 0 and BurstKb is 0", func() {
 			entry := makeOpaqueClaimConfig(nil, validEgressConfig(50000, 0))
 			_, err := parseClaimConfigs([]resourceapi.DeviceAllocationConfiguration{entry})
-			Expect(err).To(MatchError(ContainSubstring("rate_limiting.egress.burst is required")))
+			Expect(err).To(MatchError(ContainSubstring("rate_limiting.egress.burstKb is required and must be greater than 0")))
 		})
 
 		It("rejects the removed top-level policing key", func() {

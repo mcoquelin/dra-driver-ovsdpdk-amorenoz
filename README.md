@@ -101,11 +101,11 @@ spec:
               vlan: 100
               rate_limiting:
                 ingress:
-                  max_rate: 100000
-                  burst: 10000
+                  maxRateKbps: 100000
+                  burstKb: 10000
                 egress:
-                  max_rate: 50000
-                  burst: 2048
+                  maxRateKbps: 50000
+                  burstKb: 2048
 ```
 
 Field specification:
@@ -113,10 +113,10 @@ Field specification:
 | Field | Required | Description |
 |---|---|---|
 | `vlan` | no | VLAN ID to tag the OVS port (0–4095). Omit for an untagged port. |
-| `rate_limiting.ingress.max_rate` | yes (if `rate_limiting.ingress` is set) | Maximum ingress rate in kbps (`ingress_policing_rate`). 0 means unlimited. |
-| `rate_limiting.ingress.burst` | no | Maximum ingress burst size in kb (`ingress_policing_burst`). 0 or omitted means OVS default. |
-| `rate_limiting.egress.max_rate` | yes (if `rate_limiting.egress` is set) | Maximum egress rate in kbps of L3 payload, mapped to the OVS-DPDK `egress-policer` `cir` (`max_rate * 1000 / 8` bytes/s). 0 disables egress policing. |
-| `rate_limiting.egress.burst` | yes when `rate_limiting.egress.max_rate` is greater than 0 | Committed burst size in kb, mapped to the `egress-policer` `cbs` (`burst * 1000 / 8` bytes). OVS-DPDK has no default `cbs`. |
+| `rate_limiting.ingress.maxRateKbps` | yes (if `rate_limiting.ingress` is set) | Maximum ingress rate in kbps (`ingress_policing_rate`). 0 means unlimited. |
+| `rate_limiting.ingress.burstKb` | no | Maximum ingress burst size in kb (`ingress_policing_burst`). 0 or omitted means OVS default. |
+| `rate_limiting.egress.maxRateKbps` | yes (if `rate_limiting.egress` is set) | Maximum egress rate in kbps of L3 payload, mapped to the OVS-DPDK `egress-policer` `cir` (`maxRateKbps * 1000 / 8` bytes/s). Must be greater than 0; omit `rate_limiting.egress` entirely to disable egress policing. |
+| `rate_limiting.egress.burstKb` | yes (if `rate_limiting.egress` is set) | Committed burst size in kb, mapped to the `egress-policer` `cbs` (`burstKb * 1000 / 8` bytes). Must be greater than 0, as OVS-DPDK has no default `cbs`. |
 
 > `rate_limiting.ingress` polices traffic the pod sends into the bridge (OVS RX); `rate_limiting.egress` polices traffic the bridge sends to the pod (OVS TX) using the OVS-DPDK `egress-policer` QoS type.
 
@@ -315,8 +315,8 @@ The file is a JSON stream in the `metadata.resource.k8s.io/v1alpha1` format. It 
 | `mtu` | MTU value (default: 1500, or the value configured in the policy) |
 | `ingress-policing-rate` | Ingress policing rate in kbps (optional, present when configured with a positive value; `0` means unlimited) |
 | `ingress-policing-burst` | Ingress policing burst in kb (optional, present when configured with a positive value; `0` or omission uses OVS default) |
-| `egress-policing-rate` | Egress policing rate in kbps of L3 payload (optional, present when configured with a positive value; `0` disables egress policing) |
-| `egress-policing-burst` | Egress policing burst in kb (optional, present when configured with a positive value) |
+| `egress-policing-rate` | Egress policing rate in kbps of L3 payload (present when egress policing is configured; always greater than 0) |
+| `egress-policing-burst` | Egress policing burst in kb (present when egress policing is configured; always greater than 0) |
 
 ## Topology Device Plugin
 
