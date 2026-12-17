@@ -1,0 +1,21 @@
+# Example OvsDpdkBandwidthProfile.
+#
+# A profile is referenced from an OvsPortConfig with:
+#
+#   rate_limiting:
+#     profile: gold
+#
+# Changing the profile updates every OVS port that references it, without
+# recreating the pods. The inline rate_limiting values in the claim config are
+# the fallback used while the profile does not exist and after it is deleted.
+apiVersion: ovsdpdk.k8snetworkplumbingwg.io/v1alpha1
+kind: OvsDpdkBandwidthProfile
+metadata:
+  name: gold
+spec:
+  ingress:
+    maxRateKbps: 100000
+    burstKb: 10000
+  egress:
+    maxRateKbps: 50000
+    burstKb: 2048

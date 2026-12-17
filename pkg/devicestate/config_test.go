@@ -305,6 +305,29 @@ var _ = Describe("parseClaimConfigs", func() {
 			Expect(err).To(MatchError(ContainSubstring("rate_limiting.egress.burstKb is required and must be greater than 0")))
 		})
 
+		It("accepts a profile reference without inline limits", func() {
+			cfg := validConfig()
+			cfg.RateLimiting = &ovsportv1alpha1.OvsRateLimiting{Profile: "gold"}
+			entry := makeOpaqueClaimConfig(nil, cfg)
+			result, err := parseClaimConfigs([]resourceapi.DeviceAllocationConfiguration{entry})
+			Expect(err).NotTo(HaveOccurred())
+			got := result.getConfig(request)
+			Expect(got.RateLimiting.Profile).To(Equal("gold"))
+			Expect(got.RateLimiting.Ingress).To(BeNil())
+			Expect(got.RateLimiting.Egress).To(BeNil())
+		})
+
+		It("accepts a profile reference alongside inline fallback values", func() {
+			cfg := validEgressConfig(50000, 2048)
+			cfg.RateLimiting.Profile = "gold"
+			entry := makeOpaqueClaimConfig(nil, cfg)
+			result, err := parseClaimConfigs([]resourceapi.DeviceAllocationConfiguration{entry})
+			Expect(err).NotTo(HaveOccurred())
+			got := result.getConfig(request)
+			Expect(got.RateLimiting.Profile).To(Equal("gold"))
+			Expect(got.RateLimiting.Egress.MaxRateKbps).To(Equal(uint32(50000)))
+		})
+
 		It("rejects the removed top-level policing key", func() {
 			raw := []byte(`{"apiVersion":"` + ovsportv1alpha1.APIVersion + `","kind":"OvsPortConfig","policing":{"max_rate":100000}}`)
 			entry := resourceapi.DeviceAllocationConfiguration{

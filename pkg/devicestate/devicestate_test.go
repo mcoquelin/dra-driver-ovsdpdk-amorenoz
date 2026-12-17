@@ -660,6 +660,185 @@ var _ = Describe("DeviceState prepare/unprepare", func() {
 		})
 	})
 
+	Describe("Bandwidth profiles", func() {
+		goldProfile := func() *ovsdpdkdrav1alpha1.OvsDpdkBandwidthProfileSpec {
+			return &ovsdpdkdrav1alpha1.OvsDpdkBandwidthProfileSpec{
+				Ingress: &ovsdpdkdrav1alpha1.OvsDpdkBandwidthIngress{
+					MaxRateKbps: 8000,
+					BurstKb:     ptr.To(uint32(800)),
+				},
+				Egress: &ovsdpdkdrav1alpha1.OvsDpdkBandwidthEgress{
+					MaxRateKbps: 4000,
+					BurstKb:     400,
+				},
+			}
+		}
+
+		claimWithProfile := func(profile string) *resourceapi.ResourceClaim {
+			cfg := ovsportv1alpha1.OvsPortConfig{
+				RateLimiting: &ovsportv1alpha1.OvsRateLimiting{
+					Profile: profile,
+					Ingress: &ovsportv1alpha1.OvsIngressPolicing{
+						MaxRateKbps: ptr.To(uint32(1000)),
+						BurstKb:     ptr.To(uint32(100)),
+					},
+					Egress: &ovsportv1alpha1.OvsEgressPolicing{
+						MaxRateKbps: 2000,
+						BurstKb:     200,
+					},
+				},
+			}
+			cfg.APIVersion = ovsportv1alpha1.APIVersion
+			cfg.Kind = ovsportv1alpha1.KindOvsPortConfig
+
+			return makeClaimWithConfig(
+				"abcdef12-0000-0000-0000-000000000080", "pod-uid-profile",
+				"claim-profile", "vhost-profile", "br0",
+				[]resourceapi.DeviceAllocationConfiguration{makePortConfigEntry(cfg)},
+			)
+		}
+
+		It("should apply the referenced profile at prepare time and record the initial values", func(ctx SpecContext) {
+			ds, mockFS, mockOVS, _ := newDeviceStateWithMocks(ctx, nil)
+
+			mockOVS.EXPECT().ListPortsWithExternalID(mock.Anything, ovs.ExternalIDBandwidthProfile).Return(nil, nil).Once()
+			Expect(ds.UpdateBandwidthProfiles(ctx, map[string]*ovsdpdkdrav1alpha1.OvsDpdkBandwidthProfileSpec{
+				"gold": goldProfile(),
+			})).To(Succeed())
+
+			mockFS.EXPECT().CreateSocketDir(mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
+			mockOVS.EXPECT().CreatePort(mock.Anything, "br0", mock.Anything, mock.Anything,
+				mock.MatchedBy(func(p *ovs.OvsPortParams) bool {
+					return p.IngressRate == 8000 && p.IngressBurst == 800 &&
+						p.EgressRate == 4000 && p.EgressBurst == 400 &&
+						p.ExternalIDs[ovs.ExternalIDBandwidthProfile] == "gold" &&
+						p.ExternalIDs[ovs.ExternalIDInitialIngressRate] == "1000" &&
+						p.ExternalIDs[ovs.ExternalIDInitialIngressBurst] == "100" &&
+						p.ExternalIDs[ovs.ExternalIDInitialEgressRate] == "2000" &&
+						p.ExternalIDs[ovs.ExternalIDInitialEgressBurst] == "200"
+				}),
+			).Return(nil).Once()
+
+			_, err := ds.PrepareResourceClaim(ctx, claimWithProfile("gold"))
+			Expect(err).NotTo(HaveOccurred())
+		})
+
+		It("should use the initial values when the referenced profile does not exist", func(ctx SpecContext) {
+			ds, mockFS, mockOVS, _ := newDeviceStateWithMocks(ctx, nil)
+
+			mockOVS.EXPECT().ListPortsWithExternalID(mock.Anything, ovs.ExternalIDBandwidthProfile).Return(nil, nil).Once()
+			Expect(ds.UpdateBandwidthProfiles(ctx, nil)).To(Succeed())
+
+			mockFS.EXPECT().CreateSocketDir(mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
+			mockOVS.EXPECT().CreatePort(mock.Anything, "br0", mock.Anything, mock.Anything,
+				mock.MatchedBy(func(p *ovs.OvsPortParams) bool {
+					return p.IngressRate == 1000 && p.IngressBurst == 100 &&
+						p.EgressRate == 2000 && p.EgressBurst == 200 &&
+						p.ExternalIDs[ovs.ExternalIDBandwidthProfile] == "gold"
+				}),
+			).Return(nil).Once()
+
+			_, err := ds.PrepareResourceClaim(ctx, claimWithProfile("gold"))
+			Expect(err).NotTo(HaveOccurred())
+		})
+
+		It("should update a port in place when its profile changes", func(ctx SpecContext) {
+			ds, _, mockOVS, _ := newDeviceStateWithMocks(ctx, nil)
+
+			mockOVS.EXPECT().ListPortsWithExternalID(mock.Anything, ovs.ExternalIDBandwidthProfile).Return([]ovs.PortRateLimitInfo{{
+				BridgeName: "br0",
+				PortName:   "port0",
+				ExternalIDs: map[string]string{
+					ovs.ExternalIDBandwidthProfile:    "gold",
+					ovs.ExternalIDInitialIngressRate:  "1000",
+					ovs.ExternalIDInitialIngressBurst: "100",
+					ovs.ExternalIDInitialEgressRate:   "2000",
+					ovs.ExternalIDInitialEgressBurst:  "200",
+				},
+				Current: ovs.PortRateLimits{
+					IngressRateKbps: 1000, IngressBurstKb: 100,
+					EgressRateKbps: 2000, EgressBurstKb: 200,
+				},
+			}}, nil).Once()
+			mockOVS.EXPECT().SetPortRateLimits(mock.Anything, "port0", ovs.PortRateLimits{
+				IngressRateKbps: 8000, IngressBurstKb: 800,
+				EgressRateKbps: 4000, EgressBurstKb: 400,
+			}).Return(nil).Once()
+
+			Expect(ds.UpdateBandwidthProfiles(ctx, map[string]*ovsdpdkdrav1alpha1.OvsDpdkBandwidthProfileSpec{
+				"gold": goldProfile(),
+			})).To(Succeed())
+		})
+
+		It("should revert a port to its initial values when its profile is deleted", func(ctx SpecContext) {
+			ds, _, mockOVS, _ := newDeviceStateWithMocks(ctx, nil)
+
+			mockOVS.EXPECT().ListPortsWithExternalID(mock.Anything, ovs.ExternalIDBandwidthProfile).Return([]ovs.PortRateLimitInfo{{
+				BridgeName: "br0",
+				PortName:   "port0",
+				ExternalIDs: map[string]string{
+					ovs.ExternalIDBandwidthProfile:    "gold",
+					ovs.ExternalIDInitialIngressRate:  "1000",
+					ovs.ExternalIDInitialIngressBurst: "100",
+					ovs.ExternalIDInitialEgressRate:   "2000",
+					ovs.ExternalIDInitialEgressBurst:  "200",
+				},
+				Current: ovs.PortRateLimits{
+					IngressRateKbps: 8000, IngressBurstKb: 800,
+					EgressRateKbps: 4000, EgressBurstKb: 400,
+				},
+			}}, nil).Once()
+			mockOVS.EXPECT().SetPortRateLimits(mock.Anything, "port0", ovs.PortRateLimits{
+				IngressRateKbps: 1000, IngressBurstKb: 100,
+				EgressRateKbps: 2000, EgressBurstKb: 200,
+			}).Return(nil).Once()
+
+			Expect(ds.UpdateBandwidthProfiles(ctx, map[string]*ovsdpdkdrav1alpha1.OvsDpdkBandwidthProfileSpec{})).To(Succeed())
+		})
+
+		It("should ignore a port that disappears during reconciliation", func(ctx SpecContext) {
+			ds, _, mockOVS, _ := newDeviceStateWithMocks(ctx, nil)
+
+			mockOVS.EXPECT().ListPortsWithExternalID(mock.Anything, ovs.ExternalIDBandwidthProfile).Return([]ovs.PortRateLimitInfo{{
+				BridgeName: "br0",
+				PortName:   "port0",
+				ExternalIDs: map[string]string{
+					ovs.ExternalIDBandwidthProfile: "gold",
+				},
+				Current: ovs.PortRateLimits{},
+			}}, nil).Once()
+			mockOVS.EXPECT().SetPortRateLimits(mock.Anything, "port0", mock.Anything).Return(ovs.ErrPortNotFound).Once()
+
+			Expect(ds.UpdateBandwidthProfiles(ctx, map[string]*ovsdpdkdrav1alpha1.OvsDpdkBandwidthProfileSpec{
+				"gold": goldProfile(),
+			})).To(Succeed())
+		})
+
+		It("should not touch a port whose limits already match its profile", func(ctx SpecContext) {
+			ds, _, mockOVS, _ := newDeviceStateWithMocks(ctx, nil)
+
+			mockOVS.EXPECT().ListPortsWithExternalID(mock.Anything, ovs.ExternalIDBandwidthProfile).Return([]ovs.PortRateLimitInfo{{
+				BridgeName: "br0",
+				PortName:   "port0",
+				ExternalIDs: map[string]string{
+					ovs.ExternalIDBandwidthProfile:    "gold",
+					ovs.ExternalIDInitialIngressRate:  "1000",
+					ovs.ExternalIDInitialIngressBurst: "100",
+					ovs.ExternalIDInitialEgressRate:   "2000",
+					ovs.ExternalIDInitialEgressBurst:  "200",
+				},
+				Current: ovs.PortRateLimits{
+					IngressRateKbps: 8000, IngressBurstKb: 800,
+					EgressRateKbps: 4000, EgressBurstKb: 400,
+				},
+			}}, nil).Once()
+
+			Expect(ds.UpdateBandwidthProfiles(ctx, map[string]*ovsdpdkdrav1alpha1.OvsDpdkBandwidthProfileSpec{
+				"gold": goldProfile(),
+			})).To(Succeed())
+		})
+	})
+
 	Describe("UnprepareResourceClaim", func() {
 		It("should remove the socket directory and CDI spec on success", func(ctx SpecContext) {
 			ds, mockFS, mockOVS, _ := newDeviceStateWithMocks(ctx, nil)

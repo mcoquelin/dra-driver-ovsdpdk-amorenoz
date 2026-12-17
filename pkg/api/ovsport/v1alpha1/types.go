@@ -32,6 +32,17 @@ const (
 
 // OvsRateLimiting configures ingress and egress rate limiting on an OVS port.
 type OvsRateLimiting struct {
+	// Profile references a cluster-scoped OvsDpdkBandwidthProfile by name.
+	// When set, the profile's values are the effective limit for the port and
+	// are kept in sync while the port exists. The inline ingress/egress values
+	// below are used as the initial values when the profile does not exist at
+	// prepare time, and as the fallback when the profile is deleted.
+	//
+	// This allows an administrator to change the effective bandwidth of
+	// running pods without recreating their ResourceClaims.
+	// +optional
+	Profile string `json:"profile,omitempty"`
+
 	// Ingress configures policing of traffic received by OVS from the guest.
 	// +optional
 	Ingress *OvsIngressPolicing `json:"ingress,omitempty"`

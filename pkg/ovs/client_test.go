@@ -18,6 +18,39 @@ package ovs
 
 import "testing"
 
+func TestKbpsFromBytesString(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string
+		want  int
+	}{
+		{name: "converts bytes back to kbps", value: "5750000", want: 46000},
+		{name: "converts bytes back to kb", value: "256000", want: 2048},
+		{name: "zero", value: "0", want: 0},
+		{name: "invalid value", value: "not-a-number", want: 0},
+		{name: "negative value", value: "-125", want: 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := kbpsFromBytesString(tt.value); got != tt.want {
+				t.Errorf("kbpsFromBytesString(%q) = %d, want %d", tt.value, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestEgressPolicerRoundTrip(t *testing.T) {
+	for _, rate := range []int{1, 1000, 46000, 100000} {
+		cfg := egressPolicerOtherConfig(rate, rate)
+		if got := kbpsFromBytesString(cfg["cir"]); got != rate {
+			t.Errorf("cir round trip for %d = %d", rate, got)
+		}
+		if got := kbpsFromBytesString(cfg["cbs"]); got != rate {
+			t.Errorf("cbs round trip for %d = %d", rate, got)
+		}
+	}
+}
+
 func TestEgressPolicerOtherConfig(t *testing.T) {
 	tests := []struct {
 		name     string

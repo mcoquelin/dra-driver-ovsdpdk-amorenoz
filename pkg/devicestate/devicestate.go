@@ -26,6 +26,7 @@ import (
 	"maps"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -65,6 +66,12 @@ type DeviceState struct {
 	cdi               *dracdi.Handler
 	socketFS          socketfs.SocketFS
 	ovsClient         ovs.Client
+
+	// bandwidthMu serializes bandwidth-profile reconciliation with port
+	// creation, so a profile update either observes a newly created port or
+	// the port is created with the updated profile.
+	bandwidthMu       sync.Mutex
+	bandwidthProfiles map[string]*ovsdpdkdrav1alpha1.OvsDpdkBandwidthProfileSpec
 }
 
 // deviceStatusData is the driver-specific debug payload written into
@@ -80,11 +87,12 @@ type deviceStatusData struct {
 // New creates a new DeviceState with the given CDI handler, SocketFS and OVS client.
 func New(cdi *dracdi.Handler, socketFS socketfs.SocketFS, ovsClient ovs.Client) *DeviceState {
 	ds := &DeviceState{
-		log:         klog.Background().WithName("DeviceState"),
-		allocatable: AllocatableDevices{},
-		cdi:         cdi,
-		socketFS:    socketFS,
-		ovsClient:   ovsClient,
+		log:               klog.Background().WithName("DeviceState"),
+		allocatable:       AllocatableDevices{},
+		cdi:               cdi,
+		socketFS:          socketFS,
+		ovsClient:         ovsClient,
+		bandwidthProfiles: map[string]*ovsdpdkdrav1alpha1.OvsDpdkBandwidthProfileSpec{},
 	}
 	ds.updateBridges(make([]ovsdpdkdrav1alpha1.BridgeSpec, 0))
 	return ds
@@ -187,6 +195,159 @@ func (d *DeviceState) UpdatePolicyDevices(ctx context.Context, bridges []ovsdpdk
 	return nil
 }
 
+// UpdateBandwidthProfiles replaces the set of bandwidth profiles known to this
+// node and reconciles the OVS ports that reference them. Ports whose profile
+// no longer exists are reverted to the initial rate limits recorded in their
+// external IDs.
+func (d *DeviceState) UpdateBandwidthProfiles(ctx context.Context, profiles map[string]*ovsdpdkdrav1alpha1.OvsDpdkBandwidthProfileSpec) error {
+	logger := klog.FromContext(ctx).WithName("UpdateBandwidthProfiles")
+
+	if profiles == nil {
+		profiles = map[string]*ovsdpdkdrav1alpha1.OvsDpdkBandwidthProfileSpec{}
+	}
+
+	// Hold bandwidthMu across the map update and the OVS reconciliation so
+	// that a concurrent prepare either uses the new map or creates the port
+	// before the list below, and is therefore reconciled.
+	d.bandwidthMu.Lock()
+	defer d.bandwidthMu.Unlock()
+
+	d.mutex.Lock()
+	d.bandwidthProfiles = profiles
+	d.mutex.Unlock()
+
+	ports, err := d.ovsClient.ListPortsWithExternalID(ctx, ovs.ExternalIDBandwidthProfile)
+	if err != nil {
+		return fmt.Errorf("list ports with bandwidth profile: %w", err)
+	}
+
+	var errs []error
+	for _, port := range ports {
+		limits, err := d.effectiveRateLimits(port.ExternalIDs)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("port %q: %w", port.PortName, err))
+			continue
+		}
+		if limits == port.Current {
+			continue
+		}
+
+		logger.Info("Applying bandwidth profile to OVS port",
+			"port", port.PortName,
+			"bridge", port.BridgeName,
+			"profile", port.ExternalIDs[ovs.ExternalIDBandwidthProfile],
+			"limits", limits,
+		)
+		if err := d.ovsClient.SetPortRateLimits(ctx, port.PortName, limits); err != nil {
+			if errors.Is(err, ovs.ErrPortNotFound) {
+				logger.Info("OVS port disappeared during bandwidth reconciliation", "port", port.PortName)
+				continue
+			}
+			errs = append(errs, fmt.Errorf("set rate limits on port %q: %w", port.PortName, err))
+		}
+	}
+
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
+// effectiveRateLimits computes the rate limits a port should have from the
+// current profile map, falling back to the initial limits in external IDs.
+func (d *DeviceState) effectiveRateLimits(externalIDs map[string]string) (ovs.PortRateLimits, error) {
+	initial, err := initialRateLimitsFromExternalIDs(externalIDs)
+	if err != nil {
+		return ovs.PortRateLimits{}, err
+	}
+
+	profileName := externalIDs[ovs.ExternalIDBandwidthProfile]
+	if profileName == "" {
+		return initial, nil
+	}
+
+	d.mutex.RLock()
+	profile := d.bandwidthProfiles[profileName]
+	d.mutex.RUnlock()
+	if profile == nil {
+		return initial, nil
+	}
+	return profileRateLimits(profile), nil
+}
+
+// initialRateLimitsFromExternalIDs reads the inline rate limits recorded on a
+// port when it was created.
+func initialRateLimitsFromExternalIDs(externalIDs map[string]string) (ovs.PortRateLimits, error) {
+	get := func(key string) (int, error) {
+		value, ok := externalIDs[key]
+		if !ok || value == "" {
+			return 0, nil
+		}
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return 0, fmt.Errorf("invalid external ID %q value %q: %w", key, value, err)
+		}
+		return n, nil
+	}
+
+	var limits ovs.PortRateLimits
+	var err error
+	if limits.IngressRateKbps, err = get(ovs.ExternalIDInitialIngressRate); err != nil {
+		return limits, err
+	}
+	if limits.IngressBurstKb, err = get(ovs.ExternalIDInitialIngressBurst); err != nil {
+		return limits, err
+	}
+	if limits.EgressRateKbps, err = get(ovs.ExternalIDInitialEgressRate); err != nil {
+		return limits, err
+	}
+	if limits.EgressBurstKb, err = get(ovs.ExternalIDInitialEgressBurst); err != nil {
+		return limits, err
+	}
+	return limits, nil
+}
+
+// initialRateLimits returns the inline rate limits from a claim config.
+func initialRateLimits(portConfig *ovsportv1alpha1.OvsPortConfig) ovs.PortRateLimits {
+	var limits ovs.PortRateLimits
+	if portConfig == nil || portConfig.RateLimiting == nil {
+		return limits
+	}
+	rl := portConfig.RateLimiting
+	if rl.Ingress != nil {
+		if rl.Ingress.MaxRateKbps != nil {
+			limits.IngressRateKbps = int(*rl.Ingress.MaxRateKbps)
+		}
+		if rl.Ingress.BurstKb != nil {
+			limits.IngressBurstKb = int(*rl.Ingress.BurstKb)
+		}
+	}
+	if rl.Egress != nil {
+		limits.EgressRateKbps = int(rl.Egress.MaxRateKbps)
+		limits.EgressBurstKb = int(rl.Egress.BurstKb)
+	}
+	return limits
+}
+
+// profileRateLimits returns the effective rate limits of a bandwidth profile.
+func profileRateLimits(profile *ovsdpdkdrav1alpha1.OvsDpdkBandwidthProfileSpec) ovs.PortRateLimits {
+	var limits ovs.PortRateLimits
+	if profile == nil {
+		return limits
+	}
+	if profile.Ingress != nil {
+		limits.IngressRateKbps = int(profile.Ingress.MaxRateKbps)
+		if profile.Ingress.BurstKb != nil {
+			limits.IngressBurstKb = int(*profile.Ingress.BurstKb)
+		}
+	}
+	if profile.Egress != nil {
+		limits.EgressRateKbps = int(profile.Egress.MaxRateKbps)
+		limits.EgressBurstKb = int(profile.Egress.BurstKb)
+	}
+	return limits
+}
+
 // PrepareResourceClaim prepares all devices in a resource claim. It creates a
 // socket directory per device and writes the CDI spec.
 func (d *DeviceState) PrepareResourceClaim(ctx context.Context, claim *resourceapi.ResourceClaim) ([]*dratypes.PreparedDevice, error) {
@@ -256,10 +417,16 @@ func (d *DeviceState) prepareDevice(ctx context.Context, claim *resourceapi.Reso
 
 	hostSocketPath := filepath.Join(socketDir, consts.VhostSocketFilename)
 	portName := ovsPortName(claim.UID, result.Request)
-	params := ovsPortParams(claim, portConfig, bridgeSpec)
 
+	// Serialize profile resolution and port creation with bandwidth-profile
+	// reconciliation. Either the reconciler observes this port or this creation
+	// observes the latest profile map.
+	d.bandwidthMu.Lock()
+	params := d.ovsPortParams(ctx, claim, portConfig, bridgeSpec)
 	logger.Info("creating OVS port", "name", portName, "socket", hostSocketPath, "params", params)
-	if err := d.ovsClient.CreatePort(ctx, result.Device, portName, hostSocketPath, params); err != nil {
+	err := d.ovsClient.CreatePort(ctx, result.Device, portName, hostSocketPath, params)
+	d.bandwidthMu.Unlock()
+	if err != nil {
 		_ = d.socketFS.RemoveSocketDir(socketDir)
 		return nil, fmt.Errorf("create OVS port %q on bridge %q: %w", portName, result.Device, err)
 	}
@@ -481,33 +648,51 @@ func deviceMetadataAttrs(containerSocketPath string, params *ovs.OvsPortParams) 
 }
 
 // ovsPortParams creates the port parameters for a request.
-func ovsPortParams(claim *resourceapi.ResourceClaim, portConfig *ovsportv1alpha1.OvsPortConfig, bridge ovsdpdkdrav1alpha1.BridgeSpec) *ovs.OvsPortParams {
-	params := &ovs.OvsPortParams{
-		ExternalIDs: map[string]string{
-			"claim-uid":  string(claim.UID),
-			"claim-name": claim.Name,
-			"namespace":  claim.Namespace,
-			"pod-name":   claim.Status.ReservedFor[0].Name,
-		},
-		Vlan: portConfig.Vlan,
-		Mtu:  bridge.Mtu,
+func (d *DeviceState) ovsPortParams(ctx context.Context, claim *resourceapi.ResourceClaim, portConfig *ovsportv1alpha1.OvsPortConfig, bridge ovsdpdkdrav1alpha1.BridgeSpec) *ovs.OvsPortParams {
+	initial := initialRateLimits(portConfig)
+	effective := initial
+
+	externalIDs := map[string]string{
+		"claim-uid":  string(claim.UID),
+		"claim-name": claim.Name,
+		"namespace":  claim.Namespace,
+		"pod-name":   claim.Status.ReservedFor[0].Name,
 	}
 
-	if rl := portConfig.RateLimiting; rl != nil {
-		if rl.Ingress != nil {
-			if rl.Ingress.MaxRateKbps != nil {
-				params.IngressRate = int(*rl.Ingress.MaxRateKbps)
-			}
-			if rl.Ingress.BurstKb != nil {
-				params.IngressBurst = int(*rl.Ingress.BurstKb)
-			}
-		}
-		if rl.Egress != nil {
-			params.EgressRate = int(rl.Egress.MaxRateKbps)
-			params.EgressBurst = int(rl.Egress.BurstKb)
+	profileName := ""
+	if portConfig.RateLimiting != nil {
+		profileName = portConfig.RateLimiting.Profile
+	}
+	if profileName != "" {
+		// Record the profile reference and the inline values so the reconciler
+		// can switch to the profile now and restore the inline values later if
+		// the profile is deleted.
+		externalIDs[ovs.ExternalIDBandwidthProfile] = profileName
+		externalIDs[ovs.ExternalIDInitialIngressRate] = strconv.Itoa(initial.IngressRateKbps)
+		externalIDs[ovs.ExternalIDInitialIngressBurst] = strconv.Itoa(initial.IngressBurstKb)
+		externalIDs[ovs.ExternalIDInitialEgressRate] = strconv.Itoa(initial.EgressRateKbps)
+		externalIDs[ovs.ExternalIDInitialEgressBurst] = strconv.Itoa(initial.EgressBurstKb)
+
+		d.mutex.RLock()
+		profile := d.bandwidthProfiles[profileName]
+		d.mutex.RUnlock()
+		if profile != nil {
+			effective = profileRateLimits(profile)
+		} else {
+			klog.FromContext(ctx).Info("Bandwidth profile not found, using initial rate limits",
+				"profile", profileName)
 		}
 	}
-	return params
+
+	return &ovs.OvsPortParams{
+		ExternalIDs:  externalIDs,
+		Vlan:         portConfig.Vlan,
+		Mtu:          bridge.Mtu,
+		IngressRate:  effective.IngressRateKbps,
+		IngressBurst: effective.IngressBurstKb,
+		EgressRate:   effective.EgressRateKbps,
+		EgressBurst:  effective.EgressBurstKb,
+	}
 }
 
 // getPodClaimName returns the stable name of a claim in a Pod.

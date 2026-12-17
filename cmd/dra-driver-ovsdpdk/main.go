@@ -268,6 +268,14 @@ func run(ctx context.Context, config *types.Config) error {
 		return fmt.Errorf("setup config controller: %w", err)
 	}
 
+	bandwidthReconciler := controllers.NewOvsDpdkBandwidthProfileReconciler(
+		config.Manager.GetClient(),
+		devState,
+	)
+	if err := bandwidthReconciler.SetupWithManager(config.Manager); err != nil {
+		return fmt.Errorf("setup bandwidth profile controller: %w", err)
+	}
+
 	mgrErrCh := make(chan error, 1)
 	go func() {
 		if err := config.Manager.Start(ctx); err != nil {

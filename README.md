@@ -113,6 +113,7 @@ Field specification:
 | Field | Required | Description |
 |---|---|---|
 | `vlan` | no | VLAN ID to tag the OVS port (0–4095). Omit for an untagged port. |
+| `rate_limiting.profile` | no | Name of a cluster-scoped `OvsDpdkBandwidthProfile` that provides the effective rate limits. The profile is reconciled live, so it can change without recreating the claim. The inline values below are the initial/fallback limit. |
 | `rate_limiting.ingress.maxRateKbps` | yes (if `rate_limiting.ingress` is set) | Maximum ingress rate in kbps (`ingress_policing_rate`). 0 means unlimited. |
 | `rate_limiting.ingress.burstKb` | no | Maximum ingress burst size in kb (`ingress_policing_burst`). 0 or omitted means OVS default. |
 | `rate_limiting.egress.maxRateKbps` | yes (if `rate_limiting.egress` is set) | Maximum egress rate in kbps of L3 payload, mapped to the OVS-DPDK `egress-policer` `cir` (`maxRateKbps * 1000 / 8` bytes/s). Must be greater than 0; omit `rate_limiting.egress` entirely to disable egress policing. |
@@ -122,6 +123,56 @@ Field specification:
 
 
 > The `kind` must be `OvsPortConfig` and `apiVersion` must be `ovsdpdk.k8snetworkplumbingwg.io/v1alpha1`; the driver rejects configs with mismatched values.
+
+### Live bandwidth profiles
+
+The inline rate limiting values are fixed when the claim is allocated. To make
+the bandwidth of running pods adjustable — without recreating the claim or
+migrating a VM — reference a cluster-scoped `OvsDpdkBandwidthProfile` from the
+claim config:
+
+```yaml
+apiVersion: ovsdpdk.k8snetworkplumbingwg.io/v1alpha1
+kind: OvsDpdkBandwidthProfile
+metadata:
+  name: gold
+spec:
+  ingress:
+    maxRateKbps: 100000
+    burstKb: 10000
+  egress:
+    maxRateKbps: 50000
+    burstKb: 2048
+```
+
+```yaml
+# ResourceClaimTemplate devices.config opaque parameters
+rate_limiting:
+  profile: gold
+  # Optional inline fallback, also used until the profile exists.
+  ingress:
+    maxRateKbps: 10000
+    burstKb: 1000
+```
+
+When `profile` is set, the profile's values are the effective limit: the driver
+writes the profile name and the inline values to the OVS port's `external_ids`
+and updates the port in place when the profile changes. A `nil`
+`ingress`/`egress` in a profile means no limiting in that direction, so a
+profile fully defines the effective configuration.
+
+The inline values are the fallback. They are used while the referenced profile
+does not exist (for example if it is created after the pod is prepared), and
+they are restored if the profile is deleted. A profile can be created or
+deleted at any time; the driver reconciles the OVS ports on each node
+accordingly, including once at startup.
+
+> Profiles are cluster-scoped and should be managed by an administrator: they
+> control the enforcement applied to every pod that references them.
+
+A live profile change is applied directly to OVS. The rate values reported in
+`ResourceClaim.Status.Devices` and in the DRA device metadata attributes are
+those applied at prepare time; they are not rewritten when a profile changes.
 
 ## Deploying
 
