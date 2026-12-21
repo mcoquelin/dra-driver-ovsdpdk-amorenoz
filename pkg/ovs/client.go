@@ -599,12 +599,13 @@ func (c *ovsClient) SetPortRateLimits(ctx context.Context, portName string, limi
 	if limits.EgressRateKbps > 0 {
 		cfg := egressPolicerOtherConfig(limits.EgressRateKbps, limits.EgressBurstKb)
 		if port.QoS != nil {
-			qos := &QoS{UUID: *port.QoS}
-			qosOps, err := c.client.Where(qos).Mutate(qos, model.Mutation{
-				Field:   &qos.OtherConfig,
-				Mutator: ovsdb.MutateOperationInsert,
-				Value:   cfg,
-			})
+			// Replace the whole other_config map. An OVSDB "insert"
+			// mutation would not work here: for map columns it only adds
+			// keys that are absent and silently keeps the existing cir/cbs
+			// values (see ovsdb_datum_union() in OVS).
+			qosRef := &QoS{UUID: *port.QoS}
+			qos := &QoS{UUID: *port.QoS, OtherConfig: cfg}
+			qosOps, err := c.client.Where(qosRef).Update(qos, &qos.OtherConfig)
 			if err != nil {
 				return fmt.Errorf("build QoS update for port %q: %w", portName, err)
 			}
