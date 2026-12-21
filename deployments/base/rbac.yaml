@@ -25,6 +25,12 @@ rules:
   - apiGroups: ["ovsdpdk.k8snetworkplumbingwg.io"]
     resources: ["ovsdpdkconfigs"]
     verbs: ["get", "list", "watch"]
+  # Port configs live in the namespaces of the ResourceClaims that reference
+  # them, so they are watched cluster-wide. "update" is needed for the
+  # per-node finalizer that keeps a port config alive while a port uses it.
+  - apiGroups: ["ovsdpdk.k8snetworkplumbingwg.io"]
+    resources: ["ovsdpdkportconfigs"]
+    verbs: ["get", "list", "watch", "update"]
   - apiGroups: [""]
     resources: ["nodes"]
     verbs: ["get", "list", "watch"]

@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"time"
 
@@ -37,6 +38,12 @@ import (
 const (
 	// DefaultOVSRunDir is the default OVS run directory.
 	DefaultOVSRunDir = "/var/run/openvswitch"
+
+	// ExternalIDPortConfig is the external_ids key set on an OVS Port created
+	// from an OvsDpdkPortConfig. The value is "<namespace>/<name>", and the
+	// driver uses it to find the ports to reconcile when that port config
+	// changes.
+	ExternalIDPortConfig = "ovsdpdk-port-config"
 )
 
 // OvsPortParams the OVS port parameters.
@@ -49,9 +56,44 @@ type OvsPortParams struct {
 	IngressRate int
 	// IngressBurst sets ingress_policing_burst (kb) on the Interface; 0 means OVS default.
 	IngressBurst int
+	// EgressRate sets the egress-policer committed information rate in kbps of
+	// L3 payload (cir = EgressRate * 1000 / 8 bytes/s); 0 disables egress
+	// policing.
+	EgressRate int
+	// EgressBurst sets the egress-policer committed burst size in kb
+	// (cbs = EgressBurst * 1000 / 8 bytes). It must be > 0 when EgressRate > 0.
+	EgressBurst int
 	// Mtu, sets mtu_request on the Interface.
 	// Valid range: 68 (RFC 791 minimum) to 65535. Default: 1500
 	Mtu int
+}
+
+// PortRateLimits holds the rate limits of an OVS port in kbps/kb, the same
+// units used by OvsPortParams.
+type PortRateLimits struct {
+	// IngressRateKbps is ingress_policing_rate; 0 means unlimited.
+	IngressRateKbps int
+	// IngressBurstKb is ingress_policing_burst; 0 means the OVS default.
+	IngressBurstKb int
+	// EgressRateKbps is the egress-policer cir in kbps; 0 disables the policer.
+	EgressRateKbps int
+	// EgressBurstKb is the egress-policer cbs in kb.
+	EgressBurstKb int
+}
+
+// PortInfo describes an OVS port selected by an external_ids key, with the
+// port properties the driver manages as they are currently programmed in OVS.
+type PortInfo struct {
+	// BridgeName is the bridge the port is attached to.
+	BridgeName string
+	// PortName is the OVS Port name.
+	PortName string
+	// ExternalIDs is the full external_ids map of the port.
+	ExternalIDs map[string]string
+	// Vlan is the 802.1Q access VLAN tag of the port, nil when untagged.
+	Vlan *int
+	// Current is the rate limiting currently programmed in OVS.
+	Current PortRateLimits
 }
 
 // Client defines the interface for interacting with OVSDB.
@@ -67,6 +109,18 @@ type Client interface {
 
 	// DeletePort delets an OVS port.
 	DeletePort(ctx context.Context, bridgeName, portName string) error
+
+	// SetPortRateLimits updates the ingress policing and egress policer of an
+	// existing port in place. An egress rate of 0 removes the egress policer.
+	SetPortRateLimits(ctx context.Context, portName string, limits PortRateLimits) error
+
+	// SetPortVlan updates the 802.1Q access VLAN tag of an existing port in
+	// place. A nil vlan makes the port untagged.
+	SetPortVlan(ctx context.Context, portName string, vlan *int) error
+
+	// ListPortsWithExternalID returns the ports that have the given
+	// external_ids key set, with their current VLAN and rate limits.
+	ListPortsWithExternalID(ctx context.Context, key string) ([]PortInfo, error)
 
 	// SetBridgeNotifier sets a notifier callback for Bridge events.
 	SetBridgeNotifier(fn func(BridgeEvent))
@@ -106,6 +160,7 @@ func New(ctx context.Context, runDir string) (*ovsClient, error) {
 			"Bridge":       &Bridge{},
 			"Port":         &Port{},
 			"Interface":    &Interface{},
+			"QoS":          &QoS{},
 		})
 	if err != nil {
 		return nil, fmt.Errorf("build OVSDB client model: %w", err)
@@ -432,6 +487,24 @@ func (c *ovsClient) CreatePort(ctx context.Context, bridgeName, portName, socket
 		return fmt.Errorf("build interface create op: %w", err)
 	}
 
+	var qosOps []ovsdb.Operation
+	var qosUUID string
+	if params.EgressRate > 0 {
+		if params.EgressBurst <= 0 {
+			return fmt.Errorf("egress rate %d kbps requires a positive burst", params.EgressRate)
+		}
+		qosUUID = "newqos"
+		qos := &QoS{
+			UUID:        qosUUID,
+			Type:        "egress-policer",
+			OtherConfig: egressPolicerOtherConfig(params.EgressRate, params.EgressBurst),
+		}
+		qosOps, err = c.client.Create(qos)
+		if err != nil {
+			return fmt.Errorf("build qos create op: %w", err)
+		}
+	}
+
 	port := &Port{
 		UUID:        "newport",
 		Name:        portName,
@@ -439,6 +512,9 @@ func (c *ovsClient) CreatePort(ctx context.Context, bridgeName, portName, socket
 		Interfaces:  []string{"newiface"},
 		ExternalIDs: params.ExternalIDs,
 		OtherConfig: map[string]string{"transient": "true"},
+	}
+	if qosUUID != "" {
+		port.QoS = &qosUUID
 	}
 	portOps, err := c.client.Create(port)
 	if err != nil {
@@ -455,7 +531,9 @@ func (c *ovsClient) CreatePort(ctx context.Context, bridgeName, portName, socket
 		return fmt.Errorf("build bridge mutate op: %w", err)
 	}
 
-	ops := append(append(ifaceOps, portOps...), mutateOps...)
+	ops := append(ifaceOps, qosOps...)
+	ops = append(ops, portOps...)
+	ops = append(ops, mutateOps...)
 	results, err := c.client.Transact(ctx, ops...)
 	if err != nil {
 		return fmt.Errorf("create port transaction: %w", err)
@@ -468,26 +546,265 @@ func (c *ovsClient) CreatePort(ctx context.Context, bridgeName, portName, socket
 	return nil
 }
 
-// DeletePort removes the named OVS port (and its Interface) from the named bridge.
-// Returns ErrPortNotFound (wrapped) if the port does not exist in OVSDB.
-func (c *ovsClient) DeletePort(ctx context.Context, bridgeName, portName string) error {
-	portUUID, err := c.findPortUUID(ctx, portName)
-	if err != nil {
-		return err
+// egressPolicerOtherConfig returns the QoS other_config for the OVS-DPDK
+// egress-policer type. OVS expects the committed information rate in bytes/s
+// of L3 payload and the committed burst size in bytes, so the kbps/kb values
+// are converted accordingly.
+func egressPolicerOtherConfig(rateKbps, burstKb int) map[string]string {
+	return map[string]string{
+		"cir": strconv.FormatUint(uint64(rateKbps)*1000/8, 10),
+		"cbs": strconv.FormatUint(uint64(burstKb)*1000/8, 10),
 	}
-	if portUUID == "" {
+}
+
+// kbpsFromBytesString converts an egress-policer cir/cbs value in bytes to
+// kbps/kb. The conversion is exact because egressPolicerOtherConfig multiplies
+// by 1000/8 = 125.
+func kbpsFromBytesString(value string) int {
+	n, err := strconv.Atoi(value)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n * 8 / 1000
+}
+
+// SetPortRateLimits updates the ingress policing and egress policer of an
+// existing vhost-user port in place, without recreating it.
+func (c *ovsClient) SetPortRateLimits(ctx context.Context, portName string, limits PortRateLimits) error {
+	if limits.EgressRateKbps > 0 && limits.EgressBurstKb <= 0 {
+		return fmt.Errorf("egress rate %d kbps requires a positive burst", limits.EgressRateKbps)
+	}
+
+	port, err := c.findPort(ctx, portName)
+	if err != nil {
+		return fmt.Errorf("find port %q: %w", portName, err)
+	}
+	if port == nil {
+		return ErrPortNotFound
+	}
+	if len(port.Interfaces) != 1 {
+		return fmt.Errorf("port %q has %d interfaces, want 1", portName, len(port.Interfaces))
+	}
+
+	iface := &Interface{
+		UUID:                 port.Interfaces[0],
+		IngressPolicingRate:  limits.IngressRateKbps,
+		IngressPolicingBurst: limits.IngressBurstKb,
+	}
+	ops, err := c.client.Where(iface).Update(iface, &iface.IngressPolicingRate, &iface.IngressPolicingBurst)
+	if err != nil {
+		return fmt.Errorf("build interface rate-limit update for port %q: %w", portName, err)
+	}
+
+	if limits.EgressRateKbps > 0 {
+		cfg := egressPolicerOtherConfig(limits.EgressRateKbps, limits.EgressBurstKb)
+		if port.QoS != nil {
+			qos := &QoS{UUID: *port.QoS}
+			qosOps, err := c.client.Where(qos).Mutate(qos, model.Mutation{
+				Field:   &qos.OtherConfig,
+				Mutator: ovsdb.MutateOperationInsert,
+				Value:   cfg,
+			})
+			if err != nil {
+				return fmt.Errorf("build QoS update for port %q: %w", portName, err)
+			}
+			ops = append(ops, qosOps...)
+		} else {
+			qosUUID := "newqos"
+			qos := &QoS{UUID: qosUUID, Type: "egress-policer", OtherConfig: cfg}
+			qosOps, err := c.client.Create(qos)
+			if err != nil {
+				return fmt.Errorf("build QoS create for port %q: %w", portName, err)
+			}
+			portRef := &Port{UUID: port.UUID, QoS: &qosUUID}
+			setQoSOps, err := c.client.Where(portRef).Update(portRef, &portRef.QoS)
+			if err != nil {
+				return fmt.Errorf("build QoS reference update for port %q: %w", portName, err)
+			}
+			ops = append(ops, qosOps...)
+			ops = append(ops, setQoSOps...)
+		}
+	} else if port.QoS != nil {
+		portRef := &Port{UUID: port.UUID}
+		clearQoSOps, err := c.client.Where(portRef).Update(portRef, &portRef.QoS)
+		if err != nil {
+			return fmt.Errorf("build QoS reference removal for port %q: %w", portName, err)
+		}
+		qosRef := &QoS{UUID: *port.QoS}
+		deleteQoSOps, err := c.client.Where(qosRef).Delete()
+		if err != nil {
+			return fmt.Errorf("build QoS delete for port %q: %w", portName, err)
+		}
+		ops = append(ops, clearQoSOps...)
+		ops = append(ops, deleteQoSOps...)
+	}
+
+	results, err := c.client.Transact(ctx, ops...)
+	if err != nil {
+		return fmt.Errorf("set rate limits on port %q: %w", portName, err)
+	}
+	if opErrs, err := ovsdb.CheckOperationResults(results, ops); err != nil {
+		return fmt.Errorf("set rate limits on port %q: %w", portName, joinOpErrors(opErrs))
+	}
+
+	c.log.Info("Updated OVS port rate limits", "port", portName, "limits", limits)
+	return nil
+}
+
+// SetPortVlan updates the 802.1Q access VLAN tag of an existing port in place,
+// without recreating it. A nil vlan clears the tag, making the port untagged.
+func (c *ovsClient) SetPortVlan(ctx context.Context, portName string, vlan *int) error {
+	port, err := c.findPort(ctx, portName)
+	if err != nil {
+		return fmt.Errorf("find port %q: %w", portName, err)
+	}
+	if port == nil {
 		return ErrPortNotFound
 	}
 
-	// Remove port from Bridge.Ports; OVSDB GC handles the rest.
+	portRef := &Port{UUID: port.UUID, Tag: vlan}
+	ops, err := c.client.Where(portRef).Update(portRef, &portRef.Tag)
+	if err != nil {
+		return fmt.Errorf("build VLAN update for port %q: %w", portName, err)
+	}
+
+	results, err := c.client.Transact(ctx, ops...)
+	if err != nil {
+		return fmt.Errorf("set VLAN on port %q: %w", portName, err)
+	}
+	if opErrs, err := ovsdb.CheckOperationResults(results, ops); err != nil {
+		return fmt.Errorf("set VLAN on port %q: %w", portName, joinOpErrors(opErrs))
+	}
+
+	c.log.Info("Updated OVS port VLAN", "port", portName, "vlan", vlan)
+	return nil
+}
+
+// ListPortsWithExternalID returns the ports that have the given external_ids
+// key set to a non-empty value, together with their current VLAN and rate
+// limits.
+func (c *ovsClient) ListPortsWithExternalID(ctx context.Context, key string) ([]PortInfo, error) {
+	portOps, err := c.client.Select(&Port{})
+	if err != nil {
+		return nil, fmt.Errorf("build port select: %w", err)
+	}
+	ifaceOps, err := c.client.Select(&Interface{})
+	if err != nil {
+		return nil, fmt.Errorf("build interface select: %w", err)
+	}
+	qosOps, err := c.client.Select(&QoS{})
+	if err != nil {
+		return nil, fmt.Errorf("build QoS select: %w", err)
+	}
+	ops := make([]ovsdb.Operation, 0, len(portOps)+len(ifaceOps)+len(qosOps))
+	ops = append(ops, portOps...)
+	ops = append(ops, ifaceOps...)
+	ops = append(ops, qosOps...)
+
+	results, err := c.client.Transact(ctx, ops...)
+	if err != nil {
+		return nil, fmt.Errorf("select ports with external ID %q: %w", key, err)
+	}
+
+	// GetSelectResults selects the first query group for the target model's
+	// table, so each call below picks its own select operation.
+	var ports []*Port
+	if err := c.client.GetSelectResults(ops, results, &ports); err != nil {
+		return nil, fmt.Errorf("parse port select results: %w", err)
+	}
+	var ifaces []*Interface
+	if err := c.client.GetSelectResults(ops, results, &ifaces); err != nil {
+		return nil, fmt.Errorf("parse interface select results: %w", err)
+	}
+	var qoses []*QoS
+	if err := c.client.GetSelectResults(ops, results, &qoses); err != nil {
+		return nil, fmt.Errorf("parse QoS select results: %w", err)
+	}
+
+	ifaceByUUID := make(map[string]*Interface, len(ifaces))
+	for _, iface := range ifaces {
+		ifaceByUUID[iface.UUID] = iface
+	}
+	qosByUUID := make(map[string]*QoS, len(qoses))
+	for _, qos := range qoses {
+		qosByUUID[qos.UUID] = qos
+	}
+
+	infos := make([]PortInfo, 0)
+	for _, port := range ports {
+		value, ok := port.ExternalIDs[key]
+		if !ok || value == "" {
+			continue
+		}
+
+		bridge, err := c.findBridgeWithPort(ctx, port)
+		if err != nil {
+			return nil, fmt.Errorf("find bridge for port %q: %w", port.Name, err)
+		}
+
+		info := PortInfo{
+			BridgeName:  bridge.Name,
+			PortName:    port.Name,
+			ExternalIDs: port.ExternalIDs,
+			Vlan:        port.Tag,
+		}
+		if len(port.Interfaces) > 0 {
+			if iface, ok := ifaceByUUID[port.Interfaces[0]]; ok {
+				info.Current.IngressRateKbps = iface.IngressPolicingRate
+				info.Current.IngressBurstKb = iface.IngressPolicingBurst
+			}
+		}
+		if port.QoS != nil {
+			if qos, ok := qosByUUID[*port.QoS]; ok && qos.Type == "egress-policer" {
+				info.Current.EgressRateKbps = kbpsFromBytesString(qos.OtherConfig["cir"])
+				info.Current.EgressBurstKb = kbpsFromBytesString(qos.OtherConfig["cbs"])
+			}
+		}
+		infos = append(infos, info)
+	}
+
+	return infos, nil
+}
+
+// DeletePort removes the named OVS port (and its Interface) from the named bridge.
+// Returns ErrPortNotFound (wrapped) if the port does not exist in OVSDB.
+func (c *ovsClient) DeletePort(ctx context.Context, bridgeName, portName string) error {
+	port, err := c.findPort(ctx, portName)
+	if err != nil {
+		return err
+	}
+	if port == nil {
+		return ErrPortNotFound
+	}
+
+	// Remove port from Bridge.Ports.
 	bridge := &Bridge{Name: bridgeName}
 	ops, err := c.client.Where(bridge).Mutate(bridge, model.Mutation{
 		Field:   &bridge.Ports,
 		Mutator: ovsdb.MutateOperationDelete,
-		Value:   []string{portUUID},
+		Value:   []string{port.UUID},
 	})
 	if err != nil {
 		return fmt.Errorf("build bridge mutate op: %w", err)
+	}
+
+	if port.QoS != nil {
+		// QoS is a root table in the OVS schema, so OVSDB does not garbage
+		// collect it along with the Port. Delete the Port explicitly in the
+		// same transaction to release its reference to the QoS row, then
+		// delete the QoS row itself.
+		portRef := &Port{UUID: port.UUID}
+		portDeleteOps, err := c.client.Where(portRef).Delete()
+		if err != nil {
+			return fmt.Errorf("build port delete op: %w", err)
+		}
+		qosRef := &QoS{UUID: *port.QoS}
+		qosDeleteOps, err := c.client.Where(qosRef).Delete()
+		if err != nil {
+			return fmt.Errorf("build qos delete op: %w", err)
+		}
+		ops = append(ops, portDeleteOps...)
+		ops = append(ops, qosDeleteOps...)
 	}
 
 	results, err := c.client.Transact(ctx, ops...)
@@ -502,26 +819,26 @@ func (c *ovsClient) DeletePort(ctx context.Context, bridgeName, portName string)
 	return nil
 }
 
-// findPortUUID returns the OVSDB UUID of the named port via a Select
+// findPort returns the named port, or nil if it does not exist, via a Select
 // query to avoid monitoring all ports.
-func (c *ovsClient) findPortUUID(ctx context.Context, portName string) (string, error) {
+func (c *ovsClient) findPort(ctx context.Context, portName string) (*Port, error) {
 	port := &Port{Name: portName}
-	ops, err := c.client.Where(port).Select(port, &port.UUID)
+	ops, err := c.client.Where(port).Select(port)
 	if err != nil {
-		return "", fmt.Errorf("build select for port %q: %w", portName, err)
+		return nil, fmt.Errorf("build select for port %q: %w", portName, err)
 	}
 	results, err := c.client.Transact(ctx, ops...)
 	if err != nil {
-		return "", fmt.Errorf("select port %q: %w", portName, err)
+		return nil, fmt.Errorf("select port %q: %w", portName, err)
 	}
 	var ports []*Port
 	if err := c.client.GetSelectResults(ops, results, &ports); err != nil {
-		return "", fmt.Errorf("parse select results for port %q: %w", portName, err)
+		return nil, fmt.Errorf("parse select results for port %q: %w", portName, err)
 	}
 	if len(ports) == 0 {
-		return "", nil
+		return nil, nil
 	}
-	return ports[0].UUID, nil
+	return ports[0], nil
 }
 
 // findBridgeWithPort looks for the Bridge that contains a port.

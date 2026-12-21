@@ -30,6 +30,7 @@ import (
 	"sync"
 
 	resourceapi "k8s.io/api/resource/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8stypes "k8s.io/apimachinery/pkg/types"
@@ -37,7 +38,6 @@ import (
 	"k8s.io/klog/v2"
 
 	ovsdpdkdrav1alpha1 "github.com/k8snetworkplumbingwg/dra-driver-ovsdpdk/pkg/api/ovsdpdkdra/v1alpha1"
-	ovsportv1alpha1 "github.com/k8snetworkplumbingwg/dra-driver-ovsdpdk/pkg/api/ovsport/v1alpha1"
 	dracdi "github.com/k8snetworkplumbingwg/dra-driver-ovsdpdk/pkg/cdi"
 	"github.com/k8snetworkplumbingwg/dra-driver-ovsdpdk/pkg/consts"
 	"github.com/k8snetworkplumbingwg/dra-driver-ovsdpdk/pkg/ovs"
@@ -65,26 +65,54 @@ type DeviceState struct {
 	cdi               *dracdi.Handler
 	socketFS          socketfs.SocketFS
 	ovsClient         ovs.Client
+	portConfigs       PortConfigClient
+
+	// portConfigUsage records which OvsDpdkPortConfig objects the prepared
+	// ports of this node use, and drives this node's finalizer on them.
+	portConfigUsage *portConfigUsage
+
+	// reconcileMu serializes port reconciliation with port creation, so an
+	// update either observes a newly created port or the port is created from
+	// the updated configuration.
+	reconcileMu sync.Mutex
+}
+
+// portState is the set of OVS port properties the driver keeps in sync with
+// the OvsDpdkPortConfig a port was created from.
+type portState struct {
+	vlan   *int
+	limits ovs.PortRateLimits
+}
+
+// preparedPortConfig is the port configuration resolved for a device at
+// prepare time. Both fields are nil when the claim references no port config.
+type preparedPortConfig struct {
+	ref  *dratypes.PortConfigRef
+	spec *ovsdpdkdrav1alpha1.OvsDpdkPortConfigSpec
 }
 
 // deviceStatusData is the driver-specific debug payload written into
 // ResourceClaim.Status.Devices[].Data after a successful prepare.
 type deviceStatusData struct {
-	Mount        dratypes.MountInfo             `json:"mount"`
-	Socket       dratypes.SocketInfo            `json:"socket"`
-	BridgeName   string                         `json:"bridgeName"`
-	CDIDeviceIDs []string                       `json:"cdiDeviceID"`
-	Config       *ovsportv1alpha1.OvsPortConfig `json:"config,omitempty"`
+	Mount         dratypes.MountInfo                        `json:"mount"`
+	Socket        dratypes.SocketInfo                       `json:"socket"`
+	BridgeName    string                                    `json:"bridgeName"`
+	CDIDeviceIDs  []string                                  `json:"cdiDeviceID"`
+	PortConfigRef *dratypes.PortConfigRef                   `json:"portConfigRef,omitempty"`
+	Config        *ovsdpdkdrav1alpha1.OvsDpdkPortConfigSpec `json:"config,omitempty"`
 }
 
-// New creates a new DeviceState with the given CDI handler, SocketFS and OVS client.
-func New(cdi *dracdi.Handler, socketFS socketfs.SocketFS, ovsClient ovs.Client) *DeviceState {
+// New creates a new DeviceState with the given CDI handler, SocketFS, OVS
+// client and port config client.
+func New(cdi *dracdi.Handler, socketFS socketfs.SocketFS, ovsClient ovs.Client, portConfigs PortConfigClient) *DeviceState {
 	ds := &DeviceState{
-		log:         klog.Background().WithName("DeviceState"),
-		allocatable: AllocatableDevices{},
-		cdi:         cdi,
-		socketFS:    socketFS,
-		ovsClient:   ovsClient,
+		log:             klog.Background().WithName("DeviceState"),
+		allocatable:     AllocatableDevices{},
+		cdi:             cdi,
+		socketFS:        socketFS,
+		ovsClient:       ovsClient,
+		portConfigs:     portConfigs,
+		portConfigUsage: newPortConfigUsage(),
 	}
 	ds.updateBridges(make([]ovsdpdkdrav1alpha1.BridgeSpec, 0))
 	return ds
@@ -187,6 +215,238 @@ func (d *DeviceState) UpdatePolicyDevices(ctx context.Context, bridges []ovsdpdk
 	return nil
 }
 
+// ReconcilePorts brings every OVS port created from an OvsDpdkPortConfig back
+// in line with the current spec of that config. It is called whenever a port
+// config changes, and for every existing one after start-up, so that state
+// converges after a driver restart.
+func (d *DeviceState) ReconcilePorts(ctx context.Context) error {
+	logger := klog.FromContext(ctx).WithName("ReconcilePorts")
+
+	// Hold reconcileMu across the whole pass so that a concurrent prepare
+	// either creates its port before the list below, and is therefore
+	// reconciled here, or resolves its configuration afterwards and is
+	// created from the latest state.
+	d.reconcileMu.Lock()
+	defer d.reconcileMu.Unlock()
+
+	ports, err := d.ovsClient.ListPortsWithExternalID(ctx, ovs.ExternalIDPortConfig)
+	if err != nil {
+		return fmt.Errorf("list ports with a port config: %w", err)
+	}
+
+	var errs []error
+	for _, port := range ports {
+		ref, err := parsePortConfigRef(port.ExternalIDs[ovs.ExternalIDPortConfig])
+		if err != nil {
+			errs = append(errs, fmt.Errorf("port %q: %w", port.PortName, err))
+			continue
+		}
+
+		cfg, err := d.portConfigs.GetPortConfig(ctx, ref.Namespace, ref.Name)
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				// Deletion is blocked while a port uses the config, so this
+				// only happens if the finalizer was force-removed. Leave the
+				// port with the values it was created with.
+				logger.Info("OvsDpdkPortConfig of an existing port is gone, leaving the port untouched",
+					"port", port.PortName, "portConfig", ref)
+				continue
+			}
+			errs = append(errs, fmt.Errorf("port %q: get OvsDpdkPortConfig %s: %w", port.PortName, ref, err))
+			continue
+		}
+
+		if err := d.applyPortState(ctx, port, desiredPortState(&cfg.Spec)); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
+// applyPortState programs the differences between the current state of an OVS
+// port and the state its port config asks for.
+func (d *DeviceState) applyPortState(ctx context.Context, port ovs.PortInfo, desired portState) error {
+	logger := klog.FromContext(ctx).WithName("applyPortState")
+
+	if desired.limits != port.Current {
+		logger.Info("Updating OVS port rate limits",
+			"port", port.PortName, "bridge", port.BridgeName,
+			"portConfig", port.ExternalIDs[ovs.ExternalIDPortConfig],
+			"limits", desired.limits,
+		)
+		if err := d.ovsClient.SetPortRateLimits(ctx, port.PortName, desired.limits); err != nil {
+			if errors.Is(err, ovs.ErrPortNotFound) {
+				logger.Info("OVS port disappeared during reconciliation", "port", port.PortName)
+				return nil
+			}
+			return fmt.Errorf("set rate limits on port %q: %w", port.PortName, err)
+		}
+	}
+
+	if !equalVlan(desired.vlan, port.Vlan) {
+		logger.Info("Updating OVS port VLAN",
+			"port", port.PortName, "bridge", port.BridgeName,
+			"portConfig", port.ExternalIDs[ovs.ExternalIDPortConfig],
+			"vlan", desired.vlan,
+		)
+		if err := d.ovsClient.SetPortVlan(ctx, port.PortName, desired.vlan); err != nil {
+			if errors.Is(err, ovs.ErrPortNotFound) {
+				logger.Info("OVS port disappeared during reconciliation", "port", port.PortName)
+				return nil
+			}
+			return fmt.Errorf("set VLAN on port %q: %w", port.PortName, err)
+		}
+	}
+
+	return nil
+}
+
+// SyncPortConfigFinalizer makes this node's finalizer on a port config match
+// its local usage: present while at least one prepared port uses it, absent
+// otherwise. It is what blocks the deletion of a port config that is still in
+// use, and what lets a pending deletion complete once the last port is gone.
+func (d *DeviceState) SyncPortConfigFinalizer(ctx context.Context, ref dratypes.PortConfigRef) error {
+	return d.portConfigUsage.sync(ref, func(inUse bool) error {
+		if inUse {
+			return d.portConfigs.AddNodeFinalizer(ctx, ref.Namespace, ref.Name)
+		}
+		return d.portConfigs.RemoveNodeFinalizer(ctx, ref.Namespace, ref.Name)
+	})
+}
+
+// PortConfigInUse reports whether a prepared port on this node uses the given
+// port config.
+func (d *DeviceState) PortConfigInUse(ref dratypes.PortConfigRef) bool {
+	return d.portConfigUsage.inUse(ref)
+}
+
+// RestorePortConfigUsage rebuilds the port config usage index from the
+// devices checkpointed by the driver, so that a restart does not lose track
+// of the port configs this node must keep alive. The finalizers themselves
+// are not touched here: the port config controller syncs them when it
+// reconciles each object after start-up.
+func (d *DeviceState) RestorePortConfigUsage(ctx context.Context, devices []*dratypes.PreparedDevice) {
+	logger := klog.FromContext(ctx).WithName("RestorePortConfigUsage")
+
+	ports := 0
+	for _, pd := range devices {
+		if pd == nil || pd.PortConfigRef == nil {
+			continue
+		}
+		// No finalizer call: the object is already protected from the time
+		// the port was prepared.
+		_ = d.portConfigUsage.add(*pd.PortConfigRef, pd.OVSPortName, nil)
+		ports++
+	}
+
+	if ports > 0 {
+		logger.Info("Restored port config usage", "ports", ports, "portConfigs", d.portConfigUsage.refs())
+	}
+}
+
+// acquirePortConfig resolves the OvsDpdkPortConfig a request references,
+// records the port as one of its users and makes sure this node's finalizer
+// protects it before the port exists. The returned configuration is empty
+// when the claim references no port config. On success the caller must call
+// releasePortConfig once the port is gone, or if it is never created.
+func (d *DeviceState) acquirePortConfig(ctx context.Context, namespace, name, portName string) (*preparedPortConfig, error) {
+	if name == "" {
+		return &preparedPortConfig{}, nil
+	}
+	ref := dratypes.PortConfigRef{Namespace: namespace, Name: name}
+
+	if err := d.portConfigUsage.add(ref, portName, func() error {
+		return d.portConfigs.AddNodeFinalizer(ctx, ref.Namespace, ref.Name)
+	}); err != nil {
+		return nil, fmt.Errorf("reserve OvsDpdkPortConfig %s: %w", ref, err)
+	}
+
+	cfg, err := d.portConfigs.GetPortConfig(ctx, ref.Namespace, ref.Name)
+	if err != nil {
+		d.releasePortConfig(ctx, &ref, portName)
+		return nil, fmt.Errorf("get OvsDpdkPortConfig %s: %w", ref, err)
+	}
+	if cfg.DeletionTimestamp != nil {
+		d.releasePortConfig(ctx, &ref, portName)
+		return nil, fmt.Errorf("OvsDpdkPortConfig %s is being deleted", ref)
+	}
+
+	return &preparedPortConfig{ref: &ref, spec: cfg.Spec.DeepCopy()}, nil
+}
+
+// releasePortConfig drops a port from the usage index and releases this
+// node's finalizer when it was the last user of the port config.
+func (d *DeviceState) releasePortConfig(ctx context.Context, ref *dratypes.PortConfigRef, portName string) {
+	if ref == nil {
+		return
+	}
+	err := d.portConfigUsage.remove(*ref, portName, func() error {
+		return d.portConfigs.RemoveNodeFinalizer(ctx, ref.Namespace, ref.Name)
+	})
+	if err != nil {
+		// Not fatal: the usage entry is gone, and the port config controller
+		// removes the finalizer on its next reconciliation of the object.
+		klog.FromContext(ctx).Error(err, "Failed to release OvsDpdkPortConfig finalizer",
+			"portConfig", ref.String(), "port", portName)
+	}
+}
+
+// desiredPortState computes the OVS port properties a port config asks for.
+func desiredPortState(spec *ovsdpdkdrav1alpha1.OvsDpdkPortConfigSpec) portState {
+	if spec == nil {
+		return portState{}
+	}
+	state := portState{vlan: vlanPtr(spec.Vlan)}
+	if spec.RateLimiting != nil {
+		state.limits = rateLimits(spec.RateLimiting.Ingress, spec.RateLimiting.Egress)
+	}
+	return state
+}
+
+// parsePortConfigRef parses the "<namespace>/<name>" port config reference
+// recorded in the external_ids of an OVS port.
+func parsePortConfigRef(value string) (dratypes.PortConfigRef, error) {
+	namespace, name, found := strings.Cut(value, "/")
+	if !found || namespace == "" || name == "" {
+		return dratypes.PortConfigRef{}, fmt.Errorf("malformed port config reference %q, want \"<namespace>/<name>\"", value)
+	}
+	return dratypes.PortConfigRef{Namespace: namespace, Name: name}, nil
+}
+
+// vlanPtr converts an API VLAN ID to the type used by the OVS client.
+func vlanPtr(vlan *int32) *int {
+	if vlan == nil {
+		return nil
+	}
+	return new(int(*vlan))
+}
+
+// equalVlan compares two optional VLAN tags.
+func equalVlan(a, b *int) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+// rateLimits converts the ingress and egress sections of a port config into
+// OVS port rate limits.
+func rateLimits(ingress *ovsdpdkdrav1alpha1.OvsDpdkIngressPolicing, egress *ovsdpdkdrav1alpha1.OvsDpdkEgressPolicing) ovs.PortRateLimits {
+	var limits ovs.PortRateLimits
+	if ingress != nil {
+		limits.IngressRateKbps = int(ingress.MaxRateKbps)
+		if ingress.BurstKb != nil {
+			limits.IngressBurstKb = int(*ingress.BurstKb)
+		}
+	}
+	if egress != nil {
+		limits.EgressRateKbps = int(egress.MaxRateKbps)
+		limits.EgressBurstKb = int(egress.BurstKb)
+	}
+	return limits
+}
+
 // PrepareResourceClaim prepares all devices in a resource claim. It creates a
 // socket directory per device and writes the CDI spec.
 func (d *DeviceState) PrepareResourceClaim(ctx context.Context, claim *resourceapi.ResourceClaim) ([]*dratypes.PreparedDevice, error) {
@@ -203,7 +463,7 @@ func (d *DeviceState) PrepareResourceClaim(ctx context.Context, claim *resourcea
 		return nil, fmt.Errorf("multiple pods found for claim %s/%s not supported", claim.Namespace, claim.Name)
 	}
 
-	portConfigs, err := parseClaimConfigs(claim.Status.Allocation.Devices.Config)
+	portConfigRefs, err := parseClaimConfigs(claim.Status.Allocation.Devices.Config)
 	if err != nil {
 		return nil, fmt.Errorf("parse claim configs: %w", err)
 	}
@@ -213,7 +473,7 @@ func (d *DeviceState) PrepareResourceClaim(ctx context.Context, claim *resourcea
 			continue
 		}
 
-		preparedDevice, err := d.prepareDevice(ctx, claim, &result, portConfigs.getConfig(result.Request))
+		preparedDevice, err := d.prepareDevice(ctx, claim, &result, portConfigRefs.getRef(result.Request))
 		if err != nil {
 			logger.Error(err, "error preparing device", "result", result)
 			return nil, d.rollback(ctx, fmt.Errorf("error preparing device: %v", err), preparedDevices)
@@ -234,7 +494,7 @@ func (d *DeviceState) PrepareResourceClaim(ctx context.Context, claim *resourcea
 	return preparedDevices, nil
 }
 
-func (d *DeviceState) prepareDevice(ctx context.Context, claim *resourceapi.ResourceClaim, result *resourceapi.DeviceRequestAllocationResult, portConfig *ovsportv1alpha1.OvsPortConfig) (*dratypes.PreparedDevice, error) {
+func (d *DeviceState) prepareDevice(ctx context.Context, claim *resourceapi.ResourceClaim, result *resourceapi.DeviceRequestAllocationResult, portConfigName string) (*dratypes.PreparedDevice, error) {
 	logger := klog.FromContext(ctx).WithName("prepareDevice")
 
 	podUID := k8stypes.UID(claim.Status.ReservedFor[0].UID)
@@ -256,10 +516,25 @@ func (d *DeviceState) prepareDevice(ctx context.Context, claim *resourceapi.Reso
 
 	hostSocketPath := filepath.Join(socketDir, consts.VhostSocketFilename)
 	portName := ovsPortName(claim.UID, result.Request)
-	params := ovsPortParams(claim, portConfig, bridgeSpec)
 
+	// Resolve the port config and protect it with this node's finalizer
+	// before the port that depends on it exists.
+	portConfig, err := d.acquirePortConfig(ctx, claim.Namespace, portConfigName, portName)
+	if err != nil {
+		_ = d.socketFS.RemoveSocketDir(socketDir)
+		return nil, err
+	}
+
+	// Serialize configuration resolution and port creation with port
+	// reconciliation. Either the reconciler observes this port or this
+	// creation observes the latest configuration.
+	d.reconcileMu.Lock()
+	params := d.ovsPortParams(claim, portConfig, bridgeSpec)
 	logger.Info("creating OVS port", "name", portName, "socket", hostSocketPath, "params", params)
-	if err := d.ovsClient.CreatePort(ctx, result.Device, portName, hostSocketPath, params); err != nil {
+	err = d.ovsClient.CreatePort(ctx, result.Device, portName, hostSocketPath, params)
+	d.reconcileMu.Unlock()
+	if err != nil {
+		d.releasePortConfig(ctx, portConfig.ref, portName)
 		_ = d.socketFS.RemoveSocketDir(socketDir)
 		return nil, fmt.Errorf("create OVS port %q on bridge %q: %w", portName, result.Device, err)
 	}
@@ -295,7 +570,8 @@ func (d *DeviceState) prepareDevice(ctx context.Context, claim *resourceapi.Reso
 			HostPath:      hostSocketPath,
 			ContainerPath: containerSocketPath,
 		},
-		PortConfig: portConfig,
+		PortConfigRef: portConfig.ref,
+		PortConfig:    portConfig.spec,
 	}
 
 	logger.Info("Prepared successful", "device", pd)
@@ -353,8 +629,13 @@ func (d *DeviceState) unprepareDevice(ctx context.Context, pd *dratypes.Prepared
 	}
 
 	if len(errs) > 0 {
+		// Keep holding the port config: the port may still exist, and the
+		// driver retries the unprepare.
 		return errors.Join(errs...)
 	}
+
+	// The port is gone: stop holding the port config back from deletion.
+	d.releasePortConfig(ctx, pd.PortConfigRef, pd.OVSPortName)
 	logger.Info("Cleaned up claim resources", "claimUID", claimUID, "socketDir", pd.Mount.HostDir)
 	return nil
 }
@@ -380,11 +661,12 @@ func updateClaimStatus(
 	logger := klog.FromContext(ctx).WithName("updateClaimStatus")
 
 	payload, err := json.Marshal(deviceStatusData{
-		Mount:        pd.Mount,
-		Socket:       pd.Socket,
-		BridgeName:   pd.BridgeName,
-		CDIDeviceIDs: pd.Device.CDIDeviceIDs,
-		Config:       pd.PortConfig,
+		Mount:         pd.Mount,
+		Socket:        pd.Socket,
+		BridgeName:    pd.BridgeName,
+		CDIDeviceIDs:  pd.Device.CDIDeviceIDs,
+		PortConfigRef: pd.PortConfigRef,
+		Config:        pd.PortConfig,
 	})
 	if err != nil {
 		logger.Error(err, "Failed to marshal claim status data", "claimUID", claim.UID)
@@ -469,31 +751,43 @@ func deviceMetadataAttrs(containerSocketPath string, params *ovs.OvsPortParams) 
 		burst := int64(params.IngressBurst)
 		attrs["ingress-policing-burst"] = resourceapi.DeviceAttribute{IntValue: &burst}
 	}
+	if params.EgressRate > 0 {
+		rate := int64(params.EgressRate)
+		attrs["egress-policing-rate"] = resourceapi.DeviceAttribute{IntValue: &rate}
+	}
+	if params.EgressBurst > 0 {
+		burst := int64(params.EgressBurst)
+		attrs["egress-policing-burst"] = resourceapi.DeviceAttribute{IntValue: &burst}
+	}
 	return attrs
 }
 
-// ovsPortParams creates the port parameters for a request.
-func ovsPortParams(claim *resourceapi.ResourceClaim, portConfig *ovsportv1alpha1.OvsPortConfig, bridge ovsdpdkdrav1alpha1.BridgeSpec) *ovs.OvsPortParams {
-	params := &ovs.OvsPortParams{
-		ExternalIDs: map[string]string{
-			"claim-uid":  string(claim.UID),
-			"claim-name": claim.Name,
-			"namespace":  claim.Namespace,
-			"pod-name":   claim.Status.ReservedFor[0].Name,
-		},
-		Vlan: portConfig.Vlan,
-		Mtu:  bridge.Mtu,
+// ovsPortParams creates the port parameters for a request, from the port
+// config it references.
+func (d *DeviceState) ovsPortParams(claim *resourceapi.ResourceClaim, portConfig *preparedPortConfig, bridge ovsdpdkdrav1alpha1.BridgeSpec) *ovs.OvsPortParams {
+	externalIDs := map[string]string{
+		"claim-uid":  string(claim.UID),
+		"claim-name": claim.Name,
+		"namespace":  claim.Namespace,
+		"pod-name":   claim.Status.ReservedFor[0].Name,
+	}
+	if portConfig.ref != nil {
+		// Recorded so that the driver can find this port again when the port
+		// config changes.
+		externalIDs[ovs.ExternalIDPortConfig] = portConfig.ref.String()
 	}
 
-	if portConfig.Policing != nil {
-		if portConfig.Policing.MaxRate != nil {
-			params.IngressRate = int(*portConfig.Policing.MaxRate)
-		}
-		if portConfig.Policing.Burst != nil {
-			params.IngressBurst = int(*portConfig.Policing.Burst)
-		}
+	state := desiredPortState(portConfig.spec)
+
+	return &ovs.OvsPortParams{
+		ExternalIDs:  externalIDs,
+		Vlan:         state.vlan,
+		Mtu:          bridge.Mtu,
+		IngressRate:  state.limits.IngressRateKbps,
+		IngressBurst: state.limits.IngressBurstKb,
+		EgressRate:   state.limits.EgressRateKbps,
+		EgressBurst:  state.limits.EgressBurstKb,
 	}
-	return params
 }
 
 // getPodClaimName returns the stable name of a claim in a Pod.
